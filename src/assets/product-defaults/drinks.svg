@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150" fill="none">
+  <ellipse cx="120" cy="128" rx="54" ry="9" fill="#294850" fill-opacity=".12"/>
+  <path d="M78 40h84l-9 80a8 8 0 0 1-8 7H95a8 8 0 0 1-8-7l-9-80Z" fill="#FFF" fill-opacity=".72"/>
+  <path d="M84 67h73l-6 52a8 8 0 0 1-8 7h-44a8 8 0 0 1-8-7l-7-52Z" fill="url(#juice)"/>
+  <path d="m122 36 17-22" stroke="#628B8A" stroke-linecap="round" stroke-width="6"/>
+  <path d="m97 75 13-13 12 13-13 13-12-13Zm31 24 12-12 11 12-12 12-11-12Z" fill="#E9F5F0" fill-opacity=".84"/>
+  <circle cx="151" cy="45" r="18" fill="#F5C96B"/>
+  <circle cx="151" cy="45" r="12" stroke="#FFF6D8" stroke-width="2"/>
+  <path d="M151 33v24m12-12h-24m8-8 8 16m0-16-8 16" stroke="#FFF6D8" stroke-width="1.5"/>
+  <path d="M91 47h57" stroke="#FFF" stroke-linecap="round" stroke-width="4" stroke-opacity=".8"/>
+  <defs>
+    <linearGradient id="juice" x1="84" x2="154" y1="70" y2="124" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F4B65F"/>
+      <stop offset="1" stop-color="#D97849"/>
+    </linearGradient>
+  </defs>
+</svg>

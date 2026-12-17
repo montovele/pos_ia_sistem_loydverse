@@ -1,0 +1,15 @@
+node_modules/
+dist/
+bddata/
+server/data.json
+server/pos.sqlite
+server/pos.sqlite-shm
+server/pos.sqlite-wal
+server/reports/
+server/backups/
+.env
+.env.*
+!.env.example
+*.log
+print_pos/app/release/
+print_pos/.idea/

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 150" fill="none">
+  <ellipse cx="120" cy="127" rx="68" ry="10" fill="#573E2F" fill-opacity=".12"/>
+  <ellipse cx="120" cy="112" rx="72" ry="20" fill="#F8F3E9"/>
+  <ellipse cx="120" cy="108" rx="52" ry="13" fill="#E8DFD1"/>
+  <path d="M75 66h79v33a24 24 0 0 1-24 24H99a24 24 0 0 1-24-24V66Z" fill="url(#cup)"/>
+  <path d="M154 74h11a15 15 0 0 1 0 30h-12" stroke="#F7F1E8" stroke-width="9"/>
+  <ellipse cx="115" cy="67" rx="40" ry="12" fill="#FFF8EC"/>
+  <ellipse cx="115" cy="68" rx="32" ry="8" fill="#71472F"/>
+  <path d="M102 68c6-6 15-6 22 0-7 6-16 6-22 0Z" fill="#D8A66F"/>
+  <path d="M99 48c-6-8 7-11 0-20m19 21c-6-9 7-12 1-21m18 23c-6-8 7-11 1-19" stroke="#FFF9F0" stroke-linecap="round" stroke-width="4" stroke-opacity=".86"/>
+  <path d="M91 82v20" stroke="#FFF" stroke-linecap="round" stroke-width="4" stroke-opacity=".42"/>
+  <defs>
+    <linearGradient id="cup" x1="79" x2="154" y1="66" y2="122" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFDF8"/>
+      <stop offset="1" stop-color="#E9D9C5"/>
+    </linearGradient>
+  </defs>
+</svg>

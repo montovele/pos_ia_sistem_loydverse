@@ -1,0 +1,51 @@
+{
+  "releases": [
+    {
+      "id": "pandemana-print-pos-android-1-0-4-pilot",
+      "platform": "android",
+      "channel": "pilot",
+      "version": "1.0.4-pilot",
+      "fileName": "app-debug-1.0.4-pilot.apk",
+      "minOs": "Android 8.0",
+      "updatedAt": "2026-12-10T05:54:00.000Z",
+      "description": "Piloto de impresión optimizado: sesión Bluetooth reutilizable, reconexión breve antes del envío y cobro no bloqueante. Para pruebas físicas, no producción."
+    },
+    {
+      "id": "pandemana-print-pos-android-1-0-3-pilot",
+      "platform": "android",
+      "channel": "pilot",
+      "version": "1.0.3-pilot",
+      "fileName": "app-debug.apk",
+      "minOs": "Android 8.0",
+      "updatedAt": "2026-12-10T04:33:00.000Z",
+      "description": "Piloto debug para validar impresión Bluetooth por fase y compatibilidad con RawBT/servicios Android Print. Solo para pruebas; no es una versión de producción."
+    },
+    {
+      "id": "pandemana-print-pos-android-1-0-2",
+      "platform": "android",
+      "version": "1.0.2",
+      "fileName": "pandemana-print-pos-1.0.2.apk",
+      "minOs": "Android 8.0",
+      "updatedAt": "2026-12-10T03:37:00.000Z",
+      "description": "Captura de errores Android de impresión, permisos y conexión, con reintento de reportes pendientes."
+    },
+    {
+      "id": "pandemana-print-pos-android-1-0-1",
+      "platform": "android",
+      "version": "1.0.1",
+      "fileName": "pandemana-print-pos-1.0.1.apk",
+      "minOs": "Android 8.0",
+      "updatedAt": "2026-12-10T02:38:00.000Z",
+      "description": "Impresión directa Bluetooth y USB, con reporte de errores al Back Office."
+    },
+    {
+      "id": "pandemana-print-pos-android-1-0-0",
+      "platform": "android",
+      "version": "1.0.0",
+      "fileName": "pandemana-print-pos-1.0.0.apk",
+      "minOs": "Android 8.0",
+      "updatedAt": "2026-12-10T02:26:00.000Z",
+      "description": "Impresión directa Bluetooth y USB para terminales POS Android."
+    }
+  ]
+}
