@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import BackOfficeDataPanel from "./BackOfficeDataPanel.vue";
+import { canShowBackOfficePage } from "../ai-availability";
 import { backOfficeSections, findBackOfficePage } from "../backoffice-catalog";
 import type { BackOfficeViewData, BackOfficeViewEvents } from "../backoffice-types";
 
-const props = defineProps<BackOfficeViewData>();
+const props = defineProps<BackOfficeViewData & { localAiAvailable: boolean }>();
 const emit = defineEmits<BackOfficeViewEvents>();
 const selectedPageId = ref<string>(backOfficeSections[0].pages[0].id);
 const navigationCollapsed = ref(window.matchMedia("(max-width: 760px)").matches);
@@ -13,7 +14,10 @@ const visibleSections = computed(() =>
     .filter((section) => section.id !== "logs" || props.isAdmin)
     .map((section) => ({
       ...section,
-      pages: section.pages.filter((page) => page.id !== "mcp-metrics" || props.isAdmin)
+      pages: section.pages.filter((page) =>
+        (page.id !== "mcp-metrics" || props.isAdmin) &&
+        canShowBackOfficePage(page.id, props.localAiAvailable ? "connected" : "unavailable")
+      )
     }))
     .filter((section) => section.pages.length > 0)
 );
@@ -61,17 +65,19 @@ function selectPage(pageId: string) {
           class="back-office-navigation-section"
         >
           <h2>{{ section.label }}</h2>
-          <button
-            v-for="page in section.pages"
-            :key="page.id"
-            type="button"
-            class="back-office-navigation-link"
-            :class="{ active: selectedPageId === page.id }"
-            :aria-current="selectedPageId === page.id ? 'page' : undefined"
-            @click="selectPage(page.id)"
-          >
-            {{ page.label }}
-          </button>
+          <TransitionGroup name="backoffice-nav" tag="div" class="back-office-navigation-links" appear>
+            <button
+              v-for="page in section.pages"
+              :key="page.id"
+              type="button"
+              class="back-office-navigation-link"
+              :class="{ active: selectedPageId === page.id }"
+              :aria-current="selectedPageId === page.id ? 'page' : undefined"
+              @click="selectPage(page.id)"
+            >
+              {{ page.label }}
+            </button>
+          </TransitionGroup>
         </section>
       </nav>
     </aside>
@@ -329,7 +335,23 @@ function selectPage(pageId: string) {
   color: var(--ink);
   text-align: left;
   font-size: 12px;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.back-office-navigation-links {
+  display: grid;
+  gap: 3px;
+}
+
+.backoffice-nav-enter-active,
+.backoffice-nav-appear-active {
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.backoffice-nav-enter-from,
+.backoffice-nav-appear-from {
+  opacity: 0;
+  transform: translateX(-7px);
 }
 
 .back-office-navigation-link:hover,
@@ -338,8 +360,13 @@ function selectPage(pageId: string) {
   color: var(--green-dark);
 }
 
+.back-office-navigation-link:hover:not(.active) {
+  transform: translateX(2px);
+}
+
 .back-office-navigation-link.active {
   border-left: 2px solid var(--green);
+  box-shadow: inset 3px 0 var(--green);
   font-weight: 700;
 }
 
@@ -535,7 +562,10 @@ function selectPage(pageId: string) {
 @media (prefers-reduced-motion: reduce) {
   .back-office-view,
   .back-office-navigation-heading-copy,
-  .back-office-navigation nav {
+  .back-office-navigation nav,
+  .back-office-navigation-link,
+  .backoffice-nav-enter-active,
+  .backoffice-nav-appear-active {
     transition: none;
   }
 }

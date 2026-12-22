@@ -44,7 +44,7 @@ test("Loyverse status requires admin access, hides secrets, and reports local re
     assert.equal(payload.configured, false);
     assert.equal(payload.connected, false);
     assert.ok(payload.missingConfiguration.includes("LOYVERSE_CLIENT_SECRET"));
-    assert.equal(payload.records.length, 17);
+    assert.equal(payload.records.length, 16);
     assert.ok(payload.records.every((record) => record.count === 0));
   } finally {
     await new Promise<void>((resolve, reject) => {
@@ -72,6 +72,7 @@ test("full sync upserts account-scoped data and strips receipt payment details",
   process.env.LOYVERSE_CLIENT_SECRET = "test-client-secret";
   process.env.LOYVERSE_REDIRECT_URI = "https://pos.example/api/loyverse/oauth/callback";
   process.env.LOYVERSE_TOKEN_ENCRYPTION_KEY = encryptionKey;
+  const requestedPaths = new Set<string>();
   const collections: Record<string, unknown> = {
     "/categories": { categories: [{ id: "category-1", name: "Food" }] },
     "/customers": { customers: [{ id: "customer-1", name: "Test customer" }] },
@@ -107,15 +108,6 @@ test("full sync upserts account-scoped data and strips receipt payment details",
     "/stores": { stores: [{ id: "store-1", name: "Main shop" }] },
     "/suppliers/": { suppliers: [] },
     "/taxes": { taxes: [] },
-    "/variants": {
-      variants: [{
-        variant_id: "variant-1",
-        item_id: "item-1",
-        sku: "SYNC-1",
-        default_pricing_type: "FIXED",
-        default_price: 12
-      }]
-    },
     "/webhooks/": []
   };
   globalThis.fetch = async (input, init) => {
@@ -123,6 +115,7 @@ test("full sync upserts account-scoped data and strips receipt payment details",
     if (url.hostname !== "api.loyverse.com") return originalFetch(input, init);
     assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-access");
     const path = url.pathname.replace("/v1.0", "");
+    requestedPaths.add(path);
     if (!(path in collections)) return new Response("Not found", { status: 404 });
     return new Response(JSON.stringify(collections[path]), {
       status: 200,
@@ -211,6 +204,7 @@ test("full sync upserts account-scoped data and strips receipt payment details",
     }
     const finalRun = runs[runs.length - 1];
     assert.equal(finalRun?.status, "completed", JSON.stringify(finalRun?.errors));
+    assert.deepEqual([...requestedPaths].sort(), Object.keys(collections).sort());
     assert.equal(
       (db.prepare("SELECT name,sku,price FROM products").get() as { name: string; sku: string; price: number }).sku,
       "SYNC-1"
@@ -219,6 +213,11 @@ test("full sync upserts account-scoped data and strips receipt payment details",
       (db.prepare("SELECT quantity FROM store_stock").get() as { quantity: number }).quantity,
       4
     );
+    const mirroredItem = db.prepare(`
+      SELECT payload_json FROM loyverse_sync_records
+      WHERE merchant_id='merchant-1' AND resource='items' AND external_id='item-1'
+    `).get() as { payload_json: string };
+    assert.equal(JSON.parse(mirroredItem.payload_json).variants[0].variant_id, "variant-1");
     assert.equal(
       db.prepare("SELECT COUNT(*) AS count FROM loyverse_sync_records WHERE merchant_id='merchant-1' AND resource='customers' AND external_id='deleted-customer'")
         .get()?.count,

@@ -43,7 +43,6 @@ export const loyverseResources: readonly LoyverseResource[] = [
   { id: "stores", label: "Tiendas", path: "/stores", collectionKey: "stores", showDeleted: true },
   { id: "suppliers", label: "Proveedores", path: "/suppliers/", collectionKey: "suppliers", paginated: true, showDeleted: true },
   { id: "taxes", label: "Impuestos", path: "/taxes", collectionKey: "taxes", showDeleted: true },
-  { id: "variants", label: "Variantes", path: "/variants", collectionKey: "variants", paginated: true, showDeleted: true },
   { id: "webhooks", label: "Webhooks", path: "/webhooks/", collectionKey: "webhooks" }
 ];
 

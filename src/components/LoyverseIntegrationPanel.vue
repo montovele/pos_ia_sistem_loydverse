@@ -170,9 +170,10 @@ onBeforeUnmount(stopPolling);
     <p v-if="!isAdmin" class="loyverse-message error">Solo un administrador puede ver o administrar la conexión de Loyverse.</p>
     <template v-else>
       <p class="loyverse-description">
-        Importa categorías, tiendas, artículos, variantes y existencias al POS operativo usando el SKU para vincular artículos
-        existentes. Los datos locales sin correspondencia se conservan; recibos, clientes y recursos no compatibles quedan en
-        el espejo. Las producciones y desmontajes permanecen locales y no se envían a Loyverse.
+        Sincroniza una copia local de lectura de todos los recursos disponibles en la API de Loyverse. Categorías, tiendas,
+        artículos (incluidas sus variantes) y existencias se aplican al POS operativo; recibos, clientes y recursos sin modelo
+        compatible permanecen en el espejo. Los cambios locales no se envían a Loyverse, y las producciones y desmontajes siguen
+        siendo locales.
       </p>
       <p v-if="error" class="loyverse-message error" role="alert">{{ error }}</p>
       <p v-if="notice" class="loyverse-message success" role="status">{{ notice }}</p>

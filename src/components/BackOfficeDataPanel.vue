@@ -13,6 +13,7 @@ import type {
 } from "../backoffice-types";
 import type { BackOfficeReportRow } from "../backoffice-utils";
 import { findBackOfficePage } from "../backoffice-catalog";
+import BackOfficeSearchSelect from "./BackOfficeSearchSelect.vue";
 import {
   isValidQuantity,
   getMeasurementUnit,
@@ -42,8 +43,7 @@ import {
   salesByPaymentType,
   salesByTax,
   updateProductSelection,
-  summarizeProductionDetail,
-  validatedHttpsUrl
+  summarizeProductionDetail
 } from "../backoffice-utils";
 import type {
   ProductCategoryListSort,
@@ -378,7 +378,6 @@ const props = withDefaults(defineProps<BackOfficeViewProps>(), {
 });
 const emit = defineEmits<BackOfficeViewEvents>();
 const customerCsvInput = ref<HTMLInputElement | null>(null);
-const communityUrl = validatedHttpsUrl(import.meta.env.VITE_COMMUNITY_URL);
 const {
   pageId, products, categoryColorsError, sales, customers, customerDatabaseError, employees, suppliers, purchaseOrders,
   transfers, inventoryReceipts, inventoryMovementsError, inventoryReceiptsError, inventoryCount, modifiers,
@@ -3128,6 +3127,55 @@ const filteredProducts = computed(() => {
     !query || `${product.name} ${product.sku || ""} ${product.category}`.toLocaleLowerCase().includes(query)
   );
 });
+const filteredModifierGroups = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase("es-MX");
+  return props.modifiers.filter((group) =>
+    !query || `${group.name} ${group.options.map((option) => option.name).join(" ")}`
+      .toLocaleLowerCase("es-MX").includes(query)
+  );
+});
+const filteredStores = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase("es-MX");
+  return props.stores.filter((store) =>
+    !query || `${store.name} ${store.address || ""}`.toLocaleLowerCase("es-MX").includes(query)
+  );
+});
+const filteredConfiguredTaxes = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase("es-MX");
+  const taxes = Array.isArray(props.taxSettings.taxes) ? props.taxSettings.taxes : [];
+  return taxes.filter((tax) =>
+    !query || `${tax.name} ${tax.type === "included" ? "incluido" : "agregado"}`
+      .toLocaleLowerCase("es-MX").includes(query)
+  );
+});
+const filteredCustomPaymentMethods = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase("es-MX");
+  return props.paymentMethods.customMethods.filter((method) =>
+    !query || `${method.name} ${method.type} ${method.active ? "activo" : "inactivo"}`
+      .toLocaleLowerCase("es-MX").includes(query)
+  );
+});
+const filteredPaymentMethodOptions = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase("es-MX");
+  return paymentMethodOptions.filter((option) =>
+    !query || `${option.label} ${option.description} ${option.code}`
+      .toLocaleLowerCase("es-MX").includes(query)
+  );
+});
+const filteredAppErrorLogs = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase("es-MX");
+  return props.appErrorLogs.filter((entry) =>
+    !query || `${entry.source} ${entry.platform} ${entry.message} ${entry.userName || ""} ${entry.storeName || ""}`
+      .toLocaleLowerCase("es-MX").includes(query)
+  );
+});
+const filteredPosSessions = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase("es-MX");
+  return props.posSessions.filter((session) =>
+    !query || `${session.displayName} ${session.userName} ${session.username} ${session.storeName || ""}`
+      .toLocaleLowerCase("es-MX").includes(query)
+  );
+});
 const itemListCostByProduct = computed(() =>
   new Map(props.inventoryValuation.map((item) => [item.productId, item] as const))
 );
@@ -4719,17 +4767,46 @@ const isReportPage = computed(() => [
   "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type",
   "sales-by-modifier", "discounts", "taxes", "cash", "receipts"
 ].includes(props.pageId));
-const isSearchablePage = computed(() => [
-  "sales-summary", "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type",
-  "sales-by-modifier", "discounts", "taxes", "cash", "receipts", "item-list",
-  "inventory-counts", "inventory-valuation", "inventory-history", "stock-adjustments", "item-discounts",
-  "suppliers", "purchase-orders", "transfer-orders", "employee-list", "access-rights",
-  "customer-database", "time-cards"
-].includes(props.pageId));
+const isSearchablePage = computed(() => {
+  if (!props.isAdmin && ["app-logs", "pos-devices"].includes(props.pageId)) return false;
+  return [
+    "sales-summary", "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type",
+    "sales-by-modifier", "discounts", "taxes", "cash", "receipts", "item-list",
+    "inventory-counts", "inventory-valuation", "inventory-history", "stock-adjustments", "item-discounts",
+    "suppliers", "purchase-orders", "transfer-orders", "employee-list", "access-rights",
+    "customer-database", "time-cards", "modifiers", "stores", "settings-taxes",
+    "payment-methods", "app-logs", "pos-devices"
+  ].includes(props.pageId);
+});
 const isDateFilterPage = computed(() => isReportPage.value || props.pageId === "sales-summary" || props.pageId === "time-cards");
 const isSalesReportPage = computed(() =>
   findBackOfficePage(props.pageId)?.section.id === "reports"
 );
+const filterGuide = computed(() => {
+  const section = findBackOfficePage(props.pageId)?.section;
+  if (!section || (!isSearchablePage.value && !["categories", "transfer-orders"].includes(props.pageId))) return null;
+  const focusBySection: Record<string, string> = {
+    reports: "Combina periodo, sucursal y colaborador para acotar los resultados.",
+    items: "Busca por nombre y combina categoría o disponibilidad cuando estén disponibles.",
+    inventory: "Acota por estado, proveedor, sucursal, motivo o periodo según el registro.",
+    employees: "Combina búsqueda, estado, sucursal y fechas para localizar registros.",
+    customers: "Busca por nombre, correo, teléfono o código de cliente.",
+    integrations: "Busca por usuario, dispositivo, origen o mensaje del registro.",
+    settings: "Busca por nombre, tipo o estado en las opciones configuradas."
+  };
+  return { sectionLabel: section.label, hint: focusBySection[section.id] || "Usa los controles de esta vista para acotar los resultados." };
+});
+const searchPlaceholder = computed(() => {
+  const placeholders: Record<string, string> = {
+    modifiers: "Nombre del grupo u opción",
+    stores: "Nombre o domicilio de sucursal",
+    "settings-taxes": "Nombre o tipo de impuesto",
+    "payment-methods": "Nombre o tipo de método",
+    "app-logs": "Mensaje, usuario, sucursal o plataforma",
+    "pos-devices": "Dispositivo, usuario o sucursal"
+  };
+  return placeholders[props.pageId] || "Filtrar resultados";
+});
 const isEmployeeFilterPage = computed(() => props.isAdmin && [
   "sales-summary", "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type", "receipts",
   "sales-by-modifier", "discounts", "taxes", "cash"
@@ -5476,24 +5553,37 @@ async function downloadSalesByTaxCsv() {
 
 <template>
   <div class="back-office-data">
+    <section v-if="filterGuide" class="back-office-filter-guide" aria-label="Guía de filtros">
+      <header>
+        <div>
+          <span>Filtros guiados · {{ filterGuide.sectionLabel }}</span>
+          <strong>{{ filterGuide.hint }}</strong>
+        </div>
+      </header>
+      <ol>
+        <li><span>1</span><div><b>{{ pageId === 'sales-summary' ? "Define" : "Busca" }}</b><small>{{ pageId === 'sales-summary' ? "Selecciona el periodo para consultar." : "Escribe un nombre, folio o dato disponible." }}</small></div></li>
+        <li><span>2</span><div><b>Acota</b><small>Elige las opciones propias de esta sección.</small></div></li>
+        <li><span>3</span><div><b>Revisa</b><small>Los resultados se actualizan con tus filtros.</small></div></li>
+      </ol>
+    </section>
     <div v-if="isSearchablePage" class="back-office-filters">
       <label v-if="pageId !== 'sales-summary'" class="back-office-search">
         <span>Buscar</span>
-        <input v-model="search" type="search" placeholder="Filtrar resultados">
+        <input v-model="search" type="search" :placeholder="searchPlaceholder">
       </label>
       <label v-if="isEmployeeFilterPage">
         <span>Colaborador</span>
-        <select v-model="employeeFilter">
+        <BackOfficeSearchSelect v-model="employeeFilter">
           <option :value="null">Todos los colaboradores</option>
           <option v-for="employee in employees" :key="employee.id" :value="employee.id">
             {{ employee.name }}{{ employee.active ? "" : " (inactivo)" }}
           </option>
           <option :value="'unassigned'">Sin empleado registrado</option>
-        </select>
+        </BackOfficeSearchSelect>
       </label>
       <label v-if="pageId === 'purchase-orders'">
         <span>Estado</span>
-        <select v-model="purchaseOrderStatusFilter">
+        <BackOfficeSearchSelect v-model="purchaseOrderStatusFilter">
           <option value="all">Todos los estados</option>
           <option value="draft">Borrador</option>
           <option value="sent">Enviada</option>
@@ -5501,16 +5591,16 @@ async function downloadSalesByTaxCsv() {
           <option value="received">Recibida</option>
           <option value="closed">Cerrada</option>
           <option value="cancelled">Cancelada</option>
-        </select>
+        </BackOfficeSearchSelect>
       </label>
       <label v-if="pageId === 'purchase-orders'">
         <span>Proveedor</span>
-        <select v-model.number="purchaseOrderSupplierFilter">
+        <BackOfficeSearchSelect v-model.number="purchaseOrderSupplierFilter">
           <option :value="null">Todos los proveedores</option>
           <option v-for="supplier in purchaseOrderSuppliers" :key="supplier.id" :value="supplier.id">
             {{ supplier.name }}
           </option>
-        </select>
+        </BackOfficeSearchSelect>
       </label>
       <div v-if="pageId === 'sales-by-modifier' || pageId === 'discounts' || pageId === 'taxes' || pageId === 'cash'" class="back-office-summary-presets" aria-label="Navegación de periodos">
         <button type="button" @click="shiftItemSalesPeriod(-1)">Periodo anterior</button>
@@ -5530,10 +5620,10 @@ async function downloadSalesByTaxCsv() {
       </div>
       <label v-if="pageId === 'sales-summary' || pageId === 'sales-by-item' || pageId === 'sales-by-category' || pageId === 'sales-by-employee' || pageId === 'sales-by-payment-type' || pageId === 'sales-by-modifier' || pageId === 'discounts' || pageId === 'taxes' || pageId === 'receipts'">
         <span>Horario</span>
-        <select v-model="summaryTimeRange">
+        <BackOfficeSearchSelect v-model="summaryTimeRange">
           <option value="full-day">Día entero</option>
           <option value="custom">Horario personalizado</option>
-        </select>
+        </BackOfficeSearchSelect>
       </label>
       <template v-if="(pageId === 'sales-summary' || pageId === 'sales-by-item' || pageId === 'sales-by-category' || pageId === 'sales-by-employee' || pageId === 'sales-by-payment-type' || pageId === 'sales-by-modifier' || pageId === 'discounts' || pageId === 'taxes' || pageId === 'receipts') && summaryTimeRange === 'custom'">
         <label><span>Desde la hora</span><input v-model="summaryTimeFrom" type="time"></label>
@@ -5611,15 +5701,15 @@ async function downloadSalesByTaxCsv() {
         <div class="back-office-data-card-heading">
           <div><h3>{{ summaryMetricLabel(summaryMetric) }} por {{ summaryGrouping === 'day' ? 'día' : 'semana' }}</h3><span>{{ dateFrom }} – {{ dateTo }} · escala independiente por moneda</span></div>
           <div class="back-office-summary-chart-controls">
-            <label><span>Agrupar por</span><select v-model="summaryGrouping"><option value="day">Día</option><option value="week">Semana</option></select></label>
-            <label><span>Métrica</span><select v-model="summaryMetric">
+            <label><span>Agrupar por</span><BackOfficeSearchSelect v-model="summaryGrouping"><option value="day">Día</option><option value="week">Semana</option></BackOfficeSearchSelect></label>
+            <label><span>Métrica</span><BackOfficeSearchSelect v-model="summaryMetric">
               <option value="grossSales">Ventas brutas</option>
               <option value="refunds">Reembolsos</option>
               <option value="discounts">Descuentos</option>
               <option value="netSales">Ventas netas</option>
               <option value="grossProfit">Beneficio bruto</option>
-            </select></label>
-            <label><span>Gráfica</span><select v-model="summaryChartType"><option value="bar">Barras</option><option value="area">Área</option></select></label>
+            </BackOfficeSearchSelect></label>
+            <label><span>Gráfica</span><BackOfficeSearchSelect v-model="summaryChartType"><option value="bar">Barras</option><option value="area">Área</option></BackOfficeSearchSelect></label>
           </div>
         </div>
         <div v-for="series in recentSalesChartSeries" :key="series.currency" class="back-office-sales-chart">
@@ -5707,9 +5797,9 @@ async function downloadSalesByTaxCsv() {
         <p v-if="currentGroupedSummaryRows.length === 0" class="back-office-data-empty">No hay datos para mostrar.</p>
         <div v-else class="back-office-summary-pagination">
           <label>Filas por página
-            <select v-model.number="summaryTablePageSize">
+            <BackOfficeSearchSelect v-model.number="summaryTablePageSize">
               <option :value="10">10</option><option :value="25">25</option><option :value="50">50</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <span>Página {{ summaryTablePage }} de {{ summaryTablePageCount }}</span>
           <button type="button" :disabled="summaryTablePage <= 1" @click="summaryTablePage -= 1">Anterior</button>
@@ -5736,13 +5826,13 @@ async function downloadSalesByTaxCsv() {
             <span>{{ dateFrom }} – {{ dateTo }} · escala independiente por moneda</span>
           </div>
           <div class="back-office-summary-chart-controls">
-            <label><span>Agrupar por</span><select v-model="itemSalesGrouping">
+            <label><span>Agrupar por</span><BackOfficeSearchSelect v-model="itemSalesGrouping">
               <option v-for="option in itemSalesGroupingOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select></label>
-            <label><span>Métrica</span><select v-model="itemSalesMetric"><option value="netSales">Ventas netas</option><option value="grossProfit">Beneficio bruto</option></select></label>
-            <label><span>Gráfica</span><select v-model="itemSalesChartType">
+            </BackOfficeSearchSelect></label>
+            <label><span>Métrica</span><BackOfficeSearchSelect v-model="itemSalesMetric"><option value="netSales">Ventas netas</option><option value="grossProfit">Beneficio bruto</option></BackOfficeSearchSelect></label>
+            <label><span>Gráfica</span><BackOfficeSearchSelect v-model="itemSalesChartType">
               <option value="bar">Barras</option><option value="line">Línea</option><option value="pie">Circular</option>
-            </select></label>
+            </BackOfficeSearchSelect></label>
           </div>
         </div>
         <div class="back-office-sales-period-navigation" aria-label="Navegación del periodo">
@@ -5858,7 +5948,7 @@ async function downloadSalesByTaxCsv() {
         </div>
         <p v-if="itemSalesTotal === 0" class="back-office-data-empty">No hay datos para los filtros seleccionados.</p>
         <div class="back-office-summary-pagination">
-          <label><span>Filas por página</span><select v-model.number="itemSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+          <label><span>Filas por página</span><BackOfficeSearchSelect v-model.number="itemSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
           <span>Mostrando {{ itemSalesTotal === 0 ? 0 : (itemSalesPage - 1) * itemSalesPageSize + 1 }}–{{ Math.min(itemSalesPage * itemSalesPageSize, itemSalesTotal) }} de {{ itemSalesTotal }}</span>
           <button type="button" :disabled="itemSalesPage <= 1" @click="itemSalesPage -= 1">Anterior</button>
           <label><span>Página</span><input v-model="itemSalesPageDraft" type="number" min="1" :max="itemSalesPageCount" @keydown.enter="goToSalesItemPage"></label>
@@ -5928,7 +6018,7 @@ async function downloadSalesByTaxCsv() {
       </div>
       <p v-if="categorySalesTotal === 0" class="back-office-data-empty">No hay ventas por categoría para los filtros seleccionados.</p>
       <div class="back-office-summary-pagination">
-        <label><span>Filas por página</span><select v-model.number="categorySalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas por página</span><BackOfficeSearchSelect v-model.number="categorySalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
         <span>Mostrando {{ categorySalesTotal === 0 ? 0 : (categorySalesPage - 1) * categorySalesPageSize + 1 }}–{{ Math.min(categorySalesPage * categorySalesPageSize, categorySalesTotal) }} de {{ categorySalesTotal }}</span>
         <button type="button" :disabled="categorySalesPage <= 1" @click="categorySalesPage -= 1">Anterior</button>
         <label><span>Página</span><input v-model="categorySalesPageDraft" type="number" min="1" :max="categorySalesPageCount" @keydown.enter="goToSalesCategoryPage"></label>
@@ -6047,7 +6137,7 @@ async function downloadSalesByTaxCsv() {
       </div>
       <p v-if="employeeSalesTotal === 0" class="back-office-data-empty">No hay ventas por empleado para los filtros seleccionados.</p>
       <div class="back-office-summary-pagination">
-        <label><span>Filas por página</span><select v-model.number="employeeSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas por página</span><BackOfficeSearchSelect v-model.number="employeeSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
         <span>Mostrando {{ employeeSalesTotal === 0 ? 0 : (employeeSalesPage - 1) * employeeSalesPageSize + 1 }}–{{ Math.min(employeeSalesPage * employeeSalesPageSize, employeeSalesTotal) }} de {{ employeeSalesTotal }}</span>
         <button type="button" :disabled="employeeSalesPage <= 1" @click="employeeSalesPage -= 1">Anterior</button>
         <label><span>Página</span><input v-model="employeeSalesPageDraft" type="number" min="1" :max="employeeSalesPageCount" @keydown.enter="goToSalesEmployeePage"></label>
@@ -6093,7 +6183,7 @@ async function downloadSalesByTaxCsv() {
       </div>
       <p v-if="!receiptRows.length && !reportSalesLoading" class="back-office-data-empty">No hay recibos que coincidan con los filtros.</p>
       <div class="back-office-production-pagination">
-        <label><span>Filas por página</span><select v-model.number="receiptPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas por página</span><BackOfficeSearchSelect v-model.number="receiptPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
         <span>Mostrando {{ receiptTotal === 0 ? 0 : (receiptPage - 1) * receiptPageSize + 1 }}–{{ Math.min(receiptPage * receiptPageSize, receiptTotal) }} de {{ receiptTotal }}</span>
         <button type="button" :disabled="receiptPage <= 1" @click="receiptPage -= 1">Anterior</button>
         <label><span>Página</span><input v-model="receiptPageDraft" type="number" min="1" :max="receiptPageCount" @keydown.enter="goToReceiptPage"></label>
@@ -6172,7 +6262,7 @@ async function downloadSalesByTaxCsv() {
         <label><span>Página</span><input v-model="taxSalesPageDraft" type="number" min="1" :max="taxSalesPageCount" @keydown.enter="goToSalesTaxPage"></label>
         <button type="button" @click="goToSalesTaxPage">Ir</button>
         <button type="button" :disabled="taxSalesPage >= taxSalesPageCount" @click="taxSalesPage += 1">Siguiente</button>
-        <label><span>Filas</span><select v-model.number="taxSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas</span><BackOfficeSearchSelect v-model.number="taxSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
       </div>
       <p class="back-office-data-note">El sistema conserva una tasa global. Las ventas nuevas guardan la tasa y la base gravable usadas; las ventas históricas con impuesto y sin tasa guardada se separan como no clasificadas. Se excluyen tickets totalmente reembolsados; en reembolsos parciales, la base, venta neta e impuesto conservan el importe original y no se prorratean.</p>
     </section>
@@ -6218,7 +6308,7 @@ async function downloadSalesByTaxCsv() {
         <label><span>Página</span><input v-model="discountSalesPageDraft" type="number" min="1" :max="discountSalesPageCount" @keydown.enter="goToSalesDiscountPage"></label>
         <button type="button" @click="goToSalesDiscountPage">Ir</button>
         <button type="button" :disabled="discountSalesPage >= discountSalesPageCount" @click="discountSalesPage += 1">Siguiente</button>
-        <label><span>Filas</span><select v-model.number="discountSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas</span><BackOfficeSearchSelect v-model.number="discountSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
       </div>
       <p class="back-office-data-note">Los descuentos configurados conservan su nombre; los importes de ticket sin desglose y los descuentos de línea se agrupan como “sin nombre”. El residuo del descuento de ticket puede incluir canjes de puntos, que el historial no separa. Se informa el importe aplicado originalmente y no se prorratea con reembolsos.</p>
     </section>
@@ -6277,7 +6367,7 @@ async function downloadSalesByTaxCsv() {
         <label><span>Página</span><input v-model="modifierSalesPageDraft" type="number" min="1" :max="modifierSalesPageCount" @keydown.enter="goToSalesModifierPage"></label>
         <button type="button" @click="goToSalesModifierPage">Ir</button>
         <button type="button" :disabled="modifierSalesPage >= modifierSalesPageCount" @click="modifierSalesPage += 1">Siguiente</button>
-        <label><span>Filas</span><select v-model.number="modifierSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas</span><BackOfficeSearchSelect v-model.number="modifierSalesPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
       </div>
       <p class="back-office-data-note">El informe agrega modificadores de todos los tickets coincidentes, sin límite de tickets cargados en el navegador. Los reembolsos de modificadores se calculan a partir de las cantidades devueltas en sus líneas; el importe neto es ventas brutas menos reembolsos.</p>
     </section>
@@ -6328,7 +6418,7 @@ async function downloadSalesByTaxCsv() {
       </div>
       <p v-if="cashDrawerTotal === 0 && !reportSalesLoading" class="back-office-data-empty">No hay turnos para los filtros seleccionados.</p>
       <div class="back-office-production-pagination">
-        <label><span>Filas por página</span><select v-model.number="cashDrawerPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas por página</span><BackOfficeSearchSelect v-model.number="cashDrawerPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
         <span>Mostrando {{ cashDrawerTotal === 0 ? 0 : (cashDrawerPage - 1) * cashDrawerPageSize + 1 }}–{{ Math.min(cashDrawerPage * cashDrawerPageSize, cashDrawerTotal) }} de {{ cashDrawerTotal }}</span>
         <button type="button" :disabled="cashDrawerPage <= 1" @click="cashDrawerPage -= 1">Anterior</button>
         <label><span>Página</span><input v-model="cashDrawerPageDraft" type="number" min="1" :max="cashDrawerPageCount" @keydown.enter="goToCashDrawerPage"></label>
@@ -6433,19 +6523,19 @@ async function downloadSalesByTaxCsv() {
       <div class="back-office-item-list-filters">
         <label>
           <span>Categoría</span>
-          <select v-model="itemListCategoryFilter">
+          <BackOfficeSearchSelect v-model="itemListCategoryFilter">
             <option :value="null">Todas las categorías</option>
             <option value="">Sin categoría</option>
             <option v-for="category in categories" :key="category" :value="category">{{ category }}</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <label>
           <span>Alerta de inventario</span>
-          <select v-model="itemListStockFilter">
+          <BackOfficeSearchSelect v-model="itemListStockFilter">
             <option value="all">Todos los artículos</option>
             <option value="low">Existencia menor a {{ itemListLowStockThreshold }}</option>
             <option value="out">Sin existencias</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <span class="back-office-data-note">Sucursal activa: {{ stores.find(store => store.id === currentStoreId)?.name || "Sin sucursal" }}</span>
       </div>
@@ -6482,7 +6572,7 @@ async function downloadSalesByTaxCsv() {
       <p v-else class="back-office-data-note">El costo mostrado corresponde a la última recepción conocida de la sucursal y puede usar otra moneda; el margen solo se calcula cuando coincide con la moneda del artículo. La alerta de existencia baja usa el umbral local de {{ itemListLowStockThreshold }} unidades. Los artículos sin control de stock muestran “—”.</p>
       <p v-if="itemListPageError" class="back-office-data-error" role="alert">{{ itemListPageError }}</p>
       <div class="back-office-production-pagination">
-        <label><span>Filas por página</span><select v-model.number="itemListPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></select></label>
+        <label><span>Filas por página</span><BackOfficeSearchSelect v-model.number="itemListPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option></BackOfficeSearchSelect></label>
         <span>Mostrando {{ itemListProducts.length === 0 ? 0 : (itemListPage - 1) * itemListPageSize + 1 }}–{{ Math.min(itemListPage * itemListPageSize, itemListProducts.length) }} de {{ itemListProducts.length }}</span>
         <button type="button" :disabled="itemListPage <= 1" @click="itemListPage -= 1">Anterior</button>
         <label><span>Página</span><input v-model="itemListPageDraft" type="number" min="1" :max="itemListPageCount" @keydown.enter="goToItemListPage"></label>
@@ -6506,7 +6596,7 @@ async function downloadSalesByTaxCsv() {
       <p v-if="categoryColorsError" class="back-office-data-error" role="alert">{{ categoryColorsError }}</p>
       <div class="back-office-item-list-filters">
         <label><span>Buscar categoría</span><input v-model="categoryListSearch" type="search" placeholder="Nombre de categoría"></label>
-        <label><span>Ordenar por</span><select v-model="categoryListSortBy"><option value="name">Nombre</option><option value="count">Cantidad de artículos</option></select></label>
+        <label><span>Ordenar por</span><BackOfficeSearchSelect v-model="categoryListSortBy"><option value="name">Nombre</option><option value="count">Cantidad de artículos</option></BackOfficeSearchSelect></label>
         <button type="button" class="back-office-action-secondary" :aria-label="categoryListSortOrder === 'asc' ? 'Cambiar a orden descendente' : 'Cambiar a orden ascendente'" @click="categoryListSortOrder = categoryListSortOrder === 'asc' ? 'desc' : 'asc'">{{ categoryListSortOrder === "asc" ? "Ascendente" : "Descendente" }}</button>
       </div>
       <div v-for="category in categoryListPageRows" :key="category.name" class="back-office-data-row back-office-category-row">
@@ -6515,7 +6605,7 @@ async function downloadSalesByTaxCsv() {
       </div>
       <p v-if="sortedCategoryCounts.length === 0" class="back-office-data-empty">{{ categoryCounts.length === 0 ? "No hay categorías registradas." : "No hay categorías que coincidan con la búsqueda." }}</p>
       <div class="back-office-production-pagination">
-        <label><span>Filas por página</span><select v-model.number="categoryListPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option></select></label>
+        <label><span>Filas por página</span><BackOfficeSearchSelect v-model.number="categoryListPageSize"><option :value="10">10</option><option :value="25">25</option><option :value="50">50</option></BackOfficeSearchSelect></label>
         <span>Mostrando {{ sortedCategoryCounts.length === 0 ? 0 : (categoryListPage - 1) * categoryListPageSize + 1 }}–{{ Math.min(categoryListPage * categoryListPageSize, sortedCategoryCounts.length) }} de {{ sortedCategoryCounts.length }}</span>
         <button type="button" :disabled="categoryListPage <= 1" @click="categoryListPage -= 1">Anterior</button>
         <span>Página {{ categoryListPage }} de {{ categoryListPageCount }}</span>
@@ -6525,14 +6615,14 @@ async function downloadSalesByTaxCsv() {
 
     <section v-else-if="pageId === 'modifiers'" class="back-office-data-card">
       <div class="back-office-data-card-heading">
-        <div><h3>Grupos de modificadores</h3><span>{{ modifiers.length }} grupos</span></div>
+        <div><h3>Grupos de modificadores</h3><span>{{ filteredModifierGroups.length }} de {{ modifiers.length }} grupos</span></div>
         <button v-if="can('manage_catalog')" type="button" class="back-office-action-secondary" @click="emit('manageModifiers')">Administrar modificadores</button>
       </div>
-      <div v-for="group in modifiers" :key="group.id" class="back-office-data-row back-office-modifier-row">
+      <div v-for="group in filteredModifierGroups" :key="group.id" class="back-office-data-row back-office-modifier-row">
         <div><b>{{ group.name }}</b><small>{{ group.required ? "Selección obligatoria" : "Selección opcional" }}</small></div>
         <span>{{ group.options.map((option) => `${option.name}${option.priceAdjustment ? ` (${money(option.priceAdjustment, systemCurrency)})` : ""}`).join(" · ") }}</span>
       </div>
-      <p v-if="modifiers.length === 0" class="back-office-data-empty">No hay grupos de modificadores configurados.</p>
+      <p v-if="filteredModifierGroups.length === 0" class="back-office-data-empty">{{ modifiers.length === 0 ? "No hay grupos de modificadores configurados." : "No hay grupos que coincidan con la búsqueda." }}</p>
     </section>
 
     <section v-else-if="pageId === 'item-discounts'" class="back-office-data-card">
@@ -6633,10 +6723,10 @@ async function downloadSalesByTaxCsv() {
         <button v-if="can('manage_inventory') && stores.length > 1" type="button" class="back-office-action-primary" @click="emit('createTransfer')">Nuevo traspaso</button>
       </div>
       <div class="back-office-filters back-office-transfer-filters">
-        <label><span>Estado</span><select v-model="transferStatusFilter"><option value="all">Todos</option><option value="draft">Borrador</option><option value="dispatched">Enviada</option><option value="partially_received">Recibida parcialmente</option><option value="received">Recibida</option><option value="cancelled">Cancelada</option></select></label>
-        <label><span>Sucursal de origen</span><select v-model.number="transferSourceFilter"><option :value="null">Todas</option><option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option></select></label>
-        <label><span>Sucursal de destino</span><select v-model.number="transferDestinationFilter"><option :value="null">Todas</option><option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option></select></label>
-        <label><span>Ordenar por</span><select v-model="transferSortBy" @change="transferSortOrder = transferSortBy === 'date' ? 'desc' : 'asc'"><option value="date">Fecha</option><option value="number">Número</option><option value="quantity">Artículos</option></select></label>
+        <label><span>Estado</span><BackOfficeSearchSelect v-model="transferStatusFilter"><option value="all">Todos</option><option value="draft">Borrador</option><option value="dispatched">Enviada</option><option value="partially_received">Recibida parcialmente</option><option value="received">Recibida</option><option value="cancelled">Cancelada</option></BackOfficeSearchSelect></label>
+        <label><span>Sucursal de origen</span><BackOfficeSearchSelect v-model.number="transferSourceFilter"><option :value="null">Todas</option><option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option></BackOfficeSearchSelect></label>
+        <label><span>Sucursal de destino</span><BackOfficeSearchSelect v-model.number="transferDestinationFilter"><option :value="null">Todas</option><option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option></BackOfficeSearchSelect></label>
+        <label><span>Ordenar por</span><BackOfficeSearchSelect v-model="transferSortBy" @change="transferSortOrder = transferSortBy === 'date' ? 'desc' : 'asc'"><option value="date">Fecha</option><option value="number">Número</option><option value="quantity">Artículos</option></BackOfficeSearchSelect></label>
         <button type="button" class="back-office-action-secondary" :aria-label="transferSortOrder === 'asc' ? 'Orden ascendente' : 'Orden descendente'" @click="transferSortOrder = transferSortOrder === 'asc' ? 'desc' : 'asc'">{{ transferSortOrder === "asc" ? "Ascendente" : "Descendente" }}</button>
       </div>
       <div class="back-office-transfer-table-wrap">
@@ -6666,9 +6756,9 @@ async function downloadSalesByTaxCsv() {
       <p v-if="filteredTransfers.length === 0" class="back-office-data-empty">No hay traspasos que coincidan con los filtros y la búsqueda.</p>
       <div v-if="filteredTransfers.length" class="back-office-summary-pagination back-office-transfer-pagination">
         <label>Filas por página
-          <select v-model.number="transferPageSize" @change="transferPage = 1; transferPageDraft = '1'">
+          <BackOfficeSearchSelect v-model.number="transferPageSize" @change="transferPage = 1; transferPageDraft = '1'">
             <option :value="10">10</option><option :value="25">25</option><option :value="50">50</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <button type="button" :disabled="transferPage <= 1" @click="transferPage -= 1; transferPageDraft = String(transferPage)">Anterior</button>
         <label>Página <input v-model="transferPageDraft" type="number" min="1" :max="transferPageCount" @keydown.enter.prevent="applyTransferPage"> de {{ transferPageCount }}</label>
@@ -6726,13 +6816,13 @@ async function downloadSalesByTaxCsv() {
         <div class="back-office-data-card-heading">
           <div><h3>{{ pageId === "stock-adjustments" ? "Ajustes de stock" : "Movimientos de inventario" }}</h3><span>{{ pageId === "stock-adjustments" ? `${filteredStockAdjustments.length} ajustes` : `${inventoryHistoryTotal} movimientos` }}</span></div>
           <div v-if="pageId === 'stock-adjustments'" class="back-office-actions">
-            <select v-model="stockAdjustmentReasonFilter" aria-label="Filtrar ajustes por motivo">
+            <BackOfficeSearchSelect v-model="stockAdjustmentReasonFilter" aria-label="Filtrar ajustes por motivo">
               <option value="all">Todos los motivos</option>
               <option value="receive_items">Recibir artículos</option>
               <option value="inventory_count">Recuento de inventario</option>
               <option value="loss">Pérdida</option>
               <option value="damaged">Dañado</option>
-            </select>
+            </BackOfficeSearchSelect>
             <button v-if="can('manage_inventory')" type="button" class="back-office-action-primary" @click="emit('adjustStock')">Nuevo ajuste</button>
           </div>
           <button v-if="pageId === 'inventory-history' && can('manage_inventory')" type="button" class="back-office-action-primary" @click="emit('receiveInventory')">Registrar entrada</button>
@@ -6766,30 +6856,30 @@ async function downloadSalesByTaxCsv() {
             <label><span>Desde</span><input v-model="inventoryHistoryDateFrom" type="date" :max="inventoryHistoryDateTo"></label>
             <label><span>Hasta</span><input v-model="inventoryHistoryDateTo" type="date" :min="inventoryHistoryDateFrom" :max="reportToday"></label>
             <label v-if="isAdmin"><span>Sucursal</span>
-              <select v-model="inventoryHistoryStoreSelection">
+              <BackOfficeSearchSelect v-model="inventoryHistoryStoreSelection">
                 <option value="all">Todas las sucursales</option>
                 <option v-for="store in stores" :key="store.id" :value="String(store.id)">{{ store.name }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label v-if="isAdmin"><span>Colaborador</span>
-              <select v-model="inventoryHistoryEmployeeSelection">
+              <BackOfficeSearchSelect v-model="inventoryHistoryEmployeeSelection">
                 <option value="all">Todos los colaboradores</option>
                 <option value="unassigned">Sin colaborador</option>
                 <option v-for="employee in employees" :key="employee.id" :value="String(employee.id)">
                   {{ employee.name }}{{ employee.active ? "" : " (inactivo)" }}
                 </option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label><span>Tipo de movimiento</span>
-              <select v-model="inventoryHistoryReason">
+              <BackOfficeSearchSelect v-model="inventoryHistoryReason">
                 <option value="all">Todos los motivos</option>
                 <option v-for="type in inventoryHistoryTypes" :key="type" :value="type">{{ inventoryMovementLabel(type) }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label><span>Filas por página</span>
-              <select v-model.number="inventoryHistoryPageSize">
+              <BackOfficeSearchSelect v-model.number="inventoryHistoryPageSize">
                 <option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <button type="button" class="back-office-action-secondary" :disabled="inventoryHistoryLoading || inventoryReceiptHistoryLoading" @click="scheduleInventoryHistoryReload">Actualizar</button>
             <button type="button" class="back-office-export" :disabled="inventoryHistoryTotal === 0 || inventoryHistoryExporting !== null" @click="exportInventoryHistory('movements')">
@@ -6963,10 +7053,10 @@ async function downloadSalesByTaxCsv() {
           </header>
           <label class="inventory-count-form-field">
             <span>Tipo de recuento</span>
-            <select v-model="inventoryCountCreateType">
+            <BackOfficeSearchSelect v-model="inventoryCountCreateType">
               <option value="complete">Completo · todos los artículos con seguimiento de stock</option>
               <option value="partial">Parcial · seleccionar artículos</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label class="inventory-count-form-field">
             <span>Notas <small>{{ inventoryCountCreateNotes.length }}/500</small></span>
@@ -6980,17 +7070,17 @@ async function downloadSalesByTaxCsv() {
               </label>
               <label>
                 <span>Categoría</span>
-                <select v-model="inventoryCountCreateCategory">
+                <BackOfficeSearchSelect v-model="inventoryCountCreateCategory">
                   <option value="">Todas las categorías</option>
                   <option v-for="category in inventoryCountCreateCategories" :key="category" :value="category">{{ category }}</option>
-                </select>
+                </BackOfficeSearchSelect>
               </label>
               <label>
                 <span>Proveedor</span>
-                <select v-model.number="inventoryCountCreateSupplier">
+                <BackOfficeSearchSelect v-model.number="inventoryCountCreateSupplier">
                   <option :value="null">Todos los proveedores</option>
                   <option v-for="supplier in suppliers.filter(entry => entry.active)" :key="supplier.id" :value="supplier.id">{{ supplier.name }}</option>
-                </select>
+                </BackOfficeSearchSelect>
               </label>
               <span>{{ inventoryCountCreateProductIds.length }} artículos seleccionados</span>
             </div>
@@ -7082,11 +7172,11 @@ async function downloadSalesByTaxCsv() {
           <div class="back-office-actions back-office-valuation-filters">
             <label>
               <span>Categoría</span>
-              <select v-model="inventoryValuationCategory">
+              <BackOfficeSearchSelect v-model="inventoryValuationCategory">
                 <option value="all">Todas las categorías</option>
                 <option v-for="category in inventoryValuationCategories" :key="category.id" :value="String(category.id)">{{ category.name }}</option>
                 <option value="uncategorized">Sin categoría</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <button type="button" class="back-office-action-secondary" :disabled="!inventoryValuationProducts.length" @click="downloadInventoryValuationCsv">Exportar CSV</button>
           </div>
@@ -7170,18 +7260,18 @@ async function downloadSalesByTaxCsv() {
         </div>
         <div v-if="can('manage_recipes')" id="recipe-editor-form" class="back-office-config-form">
           <label><span>Artículo producido</span>
-            <select id="recipe-product-select" v-model.number="recipeDraft.productId" :disabled="recipeSaving" @change="setRecipeOutputProduct(recipeDraft.productId)">
+            <BackOfficeSearchSelect id="recipe-product-select" v-model.number="recipeDraft.productId" :disabled="recipeSaving" @change="setRecipeOutputProduct(recipeDraft.productId)">
               <option :value="0" disabled>Selecciona el producto de salida</option>
               <option v-for="product in products" :key="product.id" :value="product.id">{{ product.name }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label><span>Rendimiento del lote</span>
             <input v-model.number="recipeDraft.yieldQuantity" :disabled="recipeSaving" type="number" min="0.00001" :step="quantityStep(recipeDraft.yieldUnitCode)">
           </label>
           <label><span>Unidad de rendimiento</span>
-            <select v-model="recipeDraft.yieldUnitCode" :disabled="recipeSaving">
+            <BackOfficeSearchSelect v-model="recipeDraft.yieldUnitCode" :disabled="recipeSaving">
               <option v-for="unit in compatibleUnitsForProduct(recipeDraft.productId)" :key="unit.code" :value="unit.code">{{ unit.label }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <TransitionGroup name="production-line" tag="div" class="back-office-production-lines">
             <div
@@ -7191,15 +7281,15 @@ async function downloadSalesByTaxCsv() {
               class="back-office-config-line"
             >
               <label><span>Ingrediente {{ index + 1 }}</span>
-              <select v-model.number="ingredient.productId" :disabled="recipeSaving" @change="ingredient.unitCode = productUnitCode(ingredient.productId)">
+              <BackOfficeSearchSelect v-model.number="ingredient.productId" :disabled="recipeSaving" @change="ingredient.unitCode = productUnitCode(ingredient.productId)">
                 <option :value="0" disabled>Selecciona un ingrediente</option>
                 <option v-for="product in products.filter(entry => entry.id !== recipeDraft.productId)" :key="product.id" :value="product.id">{{ product.name }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label><span>Unidad de entrada</span>
-              <select v-model="ingredient.unitCode" :disabled="recipeSaving">
+              <BackOfficeSearchSelect v-model="ingredient.unitCode" :disabled="recipeSaving">
                 <option v-for="unit in compatibleUnitsForProduct(ingredient.productId)" :key="unit.code" :value="unit.code">{{ unit.label }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label><span>Cantidad por lote</span><input v-model.number="ingredient.quantity" :disabled="recipeSaving" type="number" min="0.00001" :step="quantityStep(ingredient.unitCode)"></label>
             <button type="button" class="back-office-row-action danger" :aria-label="`Quitar ingrediente ${index + 1}`" :disabled="recipeSaving || recipeDraft.ingredients.length < 2" @click="removeRecipeIngredientDraft(index)">Quitar</button>
@@ -7258,16 +7348,16 @@ async function downloadSalesByTaxCsv() {
             :aria-busy="productionSaving"
           >
             <label><span>Sucursal de la operación</span>
-              <select id="production-store-select" v-model.number="productionDraft.storeId" :disabled="productionSaving">
+              <BackOfficeSearchSelect id="production-store-select" v-model.number="productionDraft.storeId" :disabled="productionSaving">
                 <option :value="0" disabled>Selecciona una sucursal</option>
                 <option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label><span>Tipo de operación</span>
-              <select v-model="productionDraft.operationType" :disabled="productionSaving" @change="setProductionOperationType(productionDraft.operationType)">
+              <BackOfficeSearchSelect v-model="productionDraft.operationType" :disabled="productionSaving" @change="setProductionOperationType(productionDraft.operationType)">
                 <option value="production">Producción</option>
                 <option value="disassembly">Desmontaje</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <TransitionGroup name="production-line" tag="div" class="back-office-production-lines">
               <div
@@ -7277,15 +7367,15 @@ async function downloadSalesByTaxCsv() {
                 class="back-office-config-line"
               >
                 <label><span>{{ productionDraft.operationType === "production" ? `Artículo ${index + 1} a producir` : `Artículo ${index + 1} a desmontar` }}</span>
-                <select v-model.number="item.recipeId" :disabled="productionSaving" @change="item.unitCode = recipeById(item.recipeId)?.unitCode || 'piece'">
+                <BackOfficeSearchSelect v-model.number="item.recipeId" :disabled="productionSaving" @change="item.unitCode = recipeById(item.recipeId)?.unitCode || 'piece'">
                   <option :value="0" disabled>Selecciona una receta</option>
                   <option v-for="recipe in recipes.filter(entry => entry.active)" :key="recipe.id" :value="recipe.id">{{ recipe.productName }}</option>
-                </select>
+                </BackOfficeSearchSelect>
               </label>
               <label><span>Unidad de entrada</span>
-                <select v-model="item.unitCode" :disabled="productionSaving">
+                <BackOfficeSearchSelect v-model="item.unitCode" :disabled="productionSaving">
                   <option v-for="unit in compatibleUnitsForProduct(recipeById(item.recipeId)?.productId || 0)" :key="unit.code" :value="unit.code">{{ unit.label }}</option>
-                </select>
+                </BackOfficeSearchSelect>
               </label>
               <label><span>{{ productionDraft.operationType === "production" ? "Cantidad" : "Cantidad a desmontar" }}</span>
                 <input v-model.number="item.quantity" :disabled="productionSaving" type="number" min="0.00001" max="10000" :step="quantityStep(item.unitCode)">
@@ -7315,24 +7405,24 @@ async function downloadSalesByTaxCsv() {
         </template>
         <div class="back-office-production-filters">
           <label><span>Sucursal</span>
-            <select v-model.number="productionStoreFilter" @change="requestProductionPage(1)">
+            <BackOfficeSearchSelect v-model.number="productionStoreFilter" @change="requestProductionPage(1)">
               <option :value="0">Todas las sucursales</option>
               <option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label><span>Estado</span>
-            <select v-model="productionStatusFilter" @change="requestProductionPage(1)">
+            <BackOfficeSearchSelect v-model="productionStatusFilter" @change="requestProductionPage(1)">
               <option value="all">Todos</option>
               <option value="completed">Completadas</option>
               <option value="reversed">Revertidas</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label><span>Tipo</span>
-            <select v-model="productionTypeFilter" @change="requestProductionPage(1)">
+            <BackOfficeSearchSelect v-model="productionTypeFilter" @change="requestProductionPage(1)">
               <option value="all">Todos</option>
               <option value="production">Producciones</option>
               <option value="disassembly">Desmontajes</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <form class="back-office-production-search" @submit.prevent="requestProductionPage(1)">
             <label><span>Buscar por número, artículo, SKU o nota</span><input v-model="productionSearchDraft" type="search" maxlength="100"></label>
@@ -7368,9 +7458,9 @@ async function downloadSalesByTaxCsv() {
         <div class="back-office-production-pagination">
           <span>{{ productionPagination.total }} operaciones · Página {{ productionPagination.page }} de {{ productionPagination.totalPages || 1 }}</span>
           <label><span>Filas por página</span>
-            <select :value="productionPagination.limit" @change="requestProductionPage(1, Number(($event.target as HTMLSelectElement).value))">
+            <BackOfficeSearchSelect :value="productionPagination.limit" @change="requestProductionPage(1, Number(($event.target as HTMLSelectElement).value))">
               <option :value="10">10</option><option :value="25">25</option><option :value="50">50</option><option :value="100">100</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <div class="back-office-actions">
             <button type="button" class="back-office-action-secondary" :disabled="productionPagination.loading || !productionPagination.total" @click="emit('exportProductions')">Exportar CSV</button>
@@ -7644,28 +7734,28 @@ async function downloadSalesByTaxCsv() {
         <div v-if="pageId === 'employee-list'" class="back-office-employee-filters">
           <label>
             <span>Rol</span>
-            <select v-model="employeeRoleFilter">
+            <BackOfficeSearchSelect v-model="employeeRoleFilter">
               <option value="all">Todos los roles</option>
               <option value="admin">Administrador</option>
               <option value="manager">Gerente</option>
               <option value="cashier">Cajero</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label>
             <span>Estado</span>
-            <select v-model="employeeStatusFilter">
+            <BackOfficeSearchSelect v-model="employeeStatusFilter">
               <option value="all">Todos los estados</option>
               <option value="active">Activo</option>
               <option value="inactive">Inactivo</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label v-if="isAdmin">
             <span>Sucursal</span>
-            <select v-model="employeeStoreFilter">
+            <BackOfficeSearchSelect v-model="employeeStoreFilter">
               <option value="all">Todas las sucursales</option>
               <option value="unassigned">Sin sucursal asignada</option>
               <option v-for="store in employeeFilterStores" :key="store.id" :value="store.id">{{ store.name }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
         </div>
         <div v-if="pagedEmployees.length" class="back-office-employee-table-wrap">
@@ -7771,13 +7861,13 @@ async function downloadSalesByTaxCsv() {
           </label>
           <label class="back-office-permission-option">
             <span>Alcance base</span>
-            <select
+            <BackOfficeSearchSelect
               v-model="accessRoleForm.baseRole"
               :disabled="roleActionSettingsSaving || (Boolean(accessRoleForm.id) && assignedAccessRoleEmployees(accessRoleForm.id) > 0)"
             >
               <option value="cashier">Cajero</option>
               <option value="manager">Gerente</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <p class="back-office-data-note">El alcance base conserva las reglas actuales de sucursales. Los administradores no se pueden crear como roles personalizados.</p>
           <label class="back-office-permission-option">
@@ -7863,25 +7953,25 @@ async function downloadSalesByTaxCsv() {
           </label>
           <label v-if="isAdmin">
             Sucursal
-            <select v-model="timeClockStoreFilter">
+            <BackOfficeSearchSelect v-model="timeClockStoreFilter">
               <option value="all">Todas</option>
               <option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label v-if="isAdmin">
             Empleado
-            <select v-model="timeClockEmployeeFilter">
+            <BackOfficeSearchSelect v-model="timeClockEmployeeFilter">
               <option value="all">Todos</option>
               <option v-for="employee in employees" :key="employee.id" :value="employee.id">{{ employee.name }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label>
             Por página
-            <select v-model.number="timeClockPageSize" @change="refreshTimeClockPage(1)">
+            <BackOfficeSearchSelect v-model.number="timeClockPageSize" @change="refreshTimeClockPage(1)">
               <option :value="10">10</option>
               <option :value="25">25</option>
               <option :value="50">50</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <button type="submit" class="back-office-action-secondary" :disabled="timeClock.loading">Aplicar filtros</button>
           <button type="button" class="back-office-action-secondary" :disabled="timeClock.loading" @click="timeClockFrom = ''; timeClockUntil = ''; timeClockStoreFilter = 'all'; timeClockEmployeeFilter = 'all'; refreshTimeClockPage(1)">Limpiar</button>
@@ -7893,17 +7983,17 @@ async function downloadSalesByTaxCsv() {
           <div class="back-office-production-filters">
             <label>
               Sucursal
-              <select v-model.number="timeClockManualForm.storeId" @change="changeManualTimeClockStore">
+              <BackOfficeSearchSelect v-model.number="timeClockManualForm.storeId" @change="changeManualTimeClockStore">
                 <option :value="0" disabled>Selecciona sucursal</option>
                 <option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label>
               Empleado
-              <select v-model.number="timeClockManualForm.userId">
+              <BackOfficeSearchSelect v-model.number="timeClockManualForm.userId">
                 <option :value="0" disabled>Selecciona empleado</option>
                 <option v-for="employee in timeClockManualEmployees" :key="employee.id" :value="employee.id">{{ employee.name }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label>
               Entrada
@@ -7953,17 +8043,17 @@ async function downloadSalesByTaxCsv() {
         </label>
         <label v-if="isAdmin">
           Sucursal
-          <select v-model="hoursWorkedStoreFilter">
+          <BackOfficeSearchSelect v-model="hoursWorkedStoreFilter">
             <option value="all">Todas</option>
             <option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <label v-if="isAdmin">
           Empleado
-          <select v-model="hoursWorkedEmployeeFilter">
+          <BackOfficeSearchSelect v-model="hoursWorkedEmployeeFilter">
             <option value="all">Todos</option>
             <option v-for="employee in employees" :key="employee.id" :value="employee.id">{{ employee.name }}</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <button type="submit" class="back-office-action-secondary" :disabled="timeClock.loading">Aplicar filtros</button>
         <button type="button" class="back-office-action-secondary" :disabled="timeClock.loading" @click="resetHoursWorkedFilters">Restablecer</button>
@@ -7999,11 +8089,11 @@ async function downloadSalesByTaxCsv() {
         <div v-if="hoursByEmployee.length > 0" class="back-office-summary-pagination">
           <label>
             Filas por página
-            <select v-model.number="hoursWorkedPageSize" @change="hoursWorkedPage = 1">
+            <BackOfficeSearchSelect v-model.number="hoursWorkedPageSize" @change="hoursWorkedPage = 1">
               <option :value="10">10</option>
               <option :value="25">25</option>
               <option :value="50">50</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <button type="button" :disabled="hoursWorkedPage <= 1" @click="hoursWorkedPage -= 1">Anterior</button>
           <span>Página {{ hoursWorkedPage }} de {{ hoursWorkedPageCount }}</span>
@@ -8043,11 +8133,11 @@ async function downloadSalesByTaxCsv() {
       <div v-if="filteredCustomers.length > 0" class="back-office-summary-pagination">
         <label>
           Filas por página
-          <select v-model.number="customerPageSize" @change="customerPage = 1">
+          <BackOfficeSearchSelect v-model.number="customerPageSize" @change="customerPage = 1">
             <option :value="10">10</option>
             <option :value="25">25</option>
             <option :value="50">50</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <button type="button" :disabled="customerPage <= 1" @click="customerPage -= 1">Anterior</button>
         <span>Página {{ customerPage }} de {{ customerPageCount }}</span>
@@ -8072,12 +8162,12 @@ async function downloadSalesByTaxCsv() {
         <template v-else>
           <div class="back-office-tax-rate-form">
             <label><span>Cliente</span>
-              <select v-model.number="loyaltyHistoryCustomerId" @change="emit('clearCustomerLoyalty')">
+              <BackOfficeSearchSelect v-model.number="loyaltyHistoryCustomerId" @change="emit('clearCustomerLoyalty')">
                 <option :value="null">Selecciona un cliente</option>
                 <option v-for="customer in loyaltyCustomerOptions" :key="customer.id" :value="customer.id">
                   {{ customer.name }} · {{ customer.points.toLocaleString("es-MX") }} puntos
                 </option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <button type="button" class="back-office-action-secondary" :disabled="loyaltyHistoryCustomerId === null || loyaltyHistoryLoading" @click="loadSelectedCustomerLoyalty">
               {{ loyaltyHistoryLoading ? "Cargando…" : "Consultar movimientos" }}
@@ -8101,16 +8191,17 @@ async function downloadSalesByTaxCsv() {
 
     <section v-else-if="pageId === 'stores'" class="back-office-data-card">
       <div class="back-office-data-card-heading">
-        <div><h3>Sucursales</h3><span>{{ stores.length }} disponibles</span></div>
+        <div><h3>Sucursales</h3><span>{{ filteredStores.length }} de {{ stores.length }} disponibles</span></div>
         <button v-if="isAdmin" type="button" class="back-office-action-primary" @click="emit('createStore')">Agregar sucursal</button>
       </div>
-      <div v-for="store in stores" :key="store.id" class="back-office-data-row">
+      <div v-for="store in filteredStores" :key="store.id" class="back-office-data-row">
         <b>{{ store.name }}</b><span>{{ store.address || "Domicilio no configurado" }}</span><strong>#{{ store.id }}</strong>
         <div v-if="isAdmin" class="back-office-actions">
           <button type="button" class="back-office-row-action" @click="emit('editStore', store)">Editar</button>
           <button type="button" class="back-office-row-action danger" @click="emit('archiveStore', store)">Archivar</button>
         </div>
       </div>
+      <p v-if="filteredStores.length === 0" class="back-office-data-empty">{{ stores.length === 0 ? "No hay sucursales disponibles." : "No hay sucursales que coincidan con la búsqueda." }}</p>
     </section>
 
     <section v-else-if="pageId === 'settings-taxes'" class="back-office-data-card">
@@ -8140,17 +8231,17 @@ async function downloadSalesByTaxCsv() {
       <p class="back-office-data-note">La tasa configurada se aplica en el servidor a las nuevas ventas de todas las sucursales. Los importes de impuesto de tickets históricos no se recalculan.</p>
       <section class="back-office-count-history">
         <div class="back-office-data-card-heading">
-          <div><h4>Impuestos definidos</h4><span>{{ (Array.isArray(taxSettings.taxes) ? taxSettings.taxes : []).length }} configurados</span></div>
+          <div><h4>Impuestos definidos</h4><span>{{ filteredConfiguredTaxes.length }} de {{ (Array.isArray(taxSettings.taxes) ? taxSettings.taxes : []).length }} configurados</span></div>
           <button v-if="isAdmin" type="button" class="back-office-action-secondary" :disabled="taxSettings.actionLoading" @click="newTax">Agregar impuesto</button>
         </div>
-        <div v-for="tax in (Array.isArray(taxSettings.taxes) ? taxSettings.taxes : [])" :key="tax.id" class="back-office-data-row">
+        <div v-for="tax in filteredConfiguredTaxes" :key="tax.id" class="back-office-data-row">
           <b>{{ tax.name }}</b>
           <span>{{ (tax.rate * 100).toLocaleString("es-MX", { maximumFractionDigits: 4 }) }}% · {{ tax.type === "included" ? "Incluido en el precio" : "Agregado al precio" }}</span>
           <span>{{ tax.allStores ? "Todas las tiendas" : `${tax.storeIds.length} tienda(s)` }} · {{ tax.applyByOrderType ? "Depende del tipo de pedido" : "Todos los tipos de pedido" }}</span>
           <button v-if="isAdmin" type="button" class="back-office-row-action" :disabled="taxSettings.actionLoading" @click="editTax(tax)">Editar</button>
           <button v-if="isAdmin" type="button" class="back-office-row-action" :disabled="taxSettings.actionLoading" @click="emit('archiveTax', tax.id)">Retirar</button>
         </div>
-        <p v-if="(Array.isArray(taxSettings.taxes) ? taxSettings.taxes : []).length === 0" class="back-office-data-empty">No hay impuestos nombrados configurados.</p>
+        <p v-if="filteredConfiguredTaxes.length === 0" class="back-office-data-empty">{{ (Array.isArray(taxSettings.taxes) ? taxSettings.taxes : []).length === 0 ? "No hay impuestos nombrados configurados." : "No hay impuestos que coincidan con la búsqueda." }}</p>
       </section>
       <form v-if="taxFormOpen && isAdmin" class="back-office-count-history" @submit.prevent="saveTax">
         <h4>{{ taxDraft.id === null ? "Agregar impuesto" : "Editar impuesto" }}</h4>
@@ -8158,10 +8249,10 @@ async function downloadSalesByTaxCsv() {
           <label><span>Nombre</span><input v-model="taxDraft.name" type="text" maxlength="80" required :disabled="taxSettings.actionLoading"></label>
           <label><span>Tasa porcentual</span><input v-model.number="taxDraft.rate" type="number" min="0" max="50" step="0.01" required :disabled="taxSettings.actionLoading"></label>
           <label><span>Tipo</span>
-            <select v-model="taxDraft.type" :disabled="taxSettings.actionLoading">
+            <BackOfficeSearchSelect v-model="taxDraft.type" :disabled="taxSettings.actionLoading">
               <option value="added">Agregado al precio</option>
               <option value="included">Incluido en el precio</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label><span><input v-model="taxDraft.applyByOrderType" type="checkbox" :disabled="taxSettings.actionLoading"> Aplicación depende del tipo de pedido</span></label>
           <label><span><input v-model="taxDraft.allStores" type="checkbox" :disabled="taxSettings.actionLoading"> Disponible en todas las tiendas</span></label>
@@ -8203,20 +8294,21 @@ async function downloadSalesByTaxCsv() {
       </div>
       <p v-if="paymentMethods.error" class="back-office-data-error" role="alert">{{ paymentMethods.error }}</p>
       <p v-if="paymentMethods.loading" class="back-office-data-note">Cargando configuración de métodos de pago…</p>
-      <label v-for="option in paymentMethodOptions" :key="option.code" class="back-office-payment-method-option">
+      <label v-for="option in filteredPaymentMethodOptions" :key="option.code" class="back-office-payment-method-option">
         <span class="back-office-payment-method-icon" aria-hidden="true">{{ option.icon }}</span>
         <span><b>{{ option.label }}</b><small>{{ option.description }}</small></span>
         <input v-model="paymentMethodDraft[option.code]" type="checkbox" :disabled="!isAdmin || paymentMethods.loading || paymentMethods.actionLoading">
       </label>
+      <p v-if="filteredPaymentMethodOptions.length === 0" class="back-office-data-empty">No hay métodos de pago que coincidan con la búsqueda.</p>
       <p v-if="!isAdmin" class="back-office-data-note">Solo un administrador puede cambiar los métodos de pago globales. Los registros históricos no se modifican.</p>
       <p v-else-if="!paymentMethodDraftValid" class="back-office-data-error" role="alert">Mantén al menos un método de pago activo.</p>
       <p class="back-office-data-note">Los métodos integrados se habilitan globalmente. No configuran terminales ni cuentas externas; los pagos históricos se conservan.</p>
       <section class="back-office-count-history">
         <div class="back-office-data-card-heading">
-          <div><h4>Métodos personalizados</h4><span>Disponibilidad por sucursal</span></div>
+          <div><h4>Métodos personalizados</h4><span>{{ filteredCustomPaymentMethods.length }} de {{ paymentMethods.customMethods.length }} · disponibilidad por sucursal</span></div>
           <button v-if="isAdmin" type="button" class="back-office-action-primary" :disabled="paymentMethods.loading || paymentMethods.actionLoading" @click="createCustomPaymentMethod">Añadir método</button>
         </div>
-        <div v-for="method in paymentMethods.customMethods" :key="method.id" class="back-office-data-row">
+        <div v-for="method in filteredCustomPaymentMethods" :key="method.id" class="back-office-data-row">
           <div>
             <b>{{ method.name }}</b>
             <small>{{ method.type === "card" ? "Tarjeta" : method.type === "cheque" ? "Cheque" : "Otro" }} · {{ method.allStores ? "Todas las sucursales" : method.storeIds.map((id) => stores.find((store) => store.id === id)?.name || `Sucursal ${id}`).join(", ") }}</small>
@@ -8224,16 +8316,16 @@ async function downloadSalesByTaxCsv() {
           <span>{{ method.active ? "Activo" : "Inactivo" }}</span>
           <button v-if="isAdmin" type="button" class="back-office-row-action" :disabled="paymentMethods.actionLoading" @click="editCustomPaymentMethod(method)">Editar</button>
         </div>
-        <p v-if="paymentMethods.customMethods.length === 0" class="back-office-data-empty">No hay métodos personalizados configurados.</p>
+        <p v-if="filteredCustomPaymentMethods.length === 0" class="back-office-data-empty">{{ paymentMethods.customMethods.length === 0 ? "No hay métodos personalizados configurados." : "No hay métodos personalizados que coincidan con la búsqueda." }}</p>
         <p v-if="!isAdmin" class="back-office-data-note">Los métodos personalizados disponibles en esta sucursal son de solo lectura.</p>
         <form v-if="customPaymentMethodFormOpen && isAdmin" class="back-office-tax-rate-form" @submit.prevent="saveCustomPaymentMethod">
           <label><span>Nombre</span><input v-model="customPaymentMethodDraft.name" type="text" maxlength="60" required :disabled="paymentMethods.actionLoading"></label>
           <label><span>Tipo</span>
-            <select v-model="customPaymentMethodDraft.type" :disabled="paymentMethods.actionLoading">
+            <BackOfficeSearchSelect v-model="customPaymentMethodDraft.type" :disabled="paymentMethods.actionLoading">
               <option value="card">Tarjeta</option>
               <option value="cheque">Cheque</option>
               <option value="other">Otro</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label class="back-office-payment-method-option">
             <span><b>Disponibilidad</b><small>Permite usarlo en todas las sucursales</small></span>
@@ -8321,20 +8413,6 @@ async function downloadSalesByTaxCsv() {
       </div>
     </section>
 
-    <section v-else-if="pageId === 'billing-subscriptions'" class="back-office-data-card">
-      <div class="back-office-data-card-heading">
-        <div><h3>Facturación y suscripciones</h3><span>Estado de esta capacidad</span></div>
-        <span class="back-office-status-pill">No disponible</span>
-      </div>
-      <div class="back-office-unavailable-state">
-        <span class="back-office-unavailable-mark" aria-hidden="true">i</span>
-        <div>
-          <strong>La facturación no está habilitada en este sistema</strong>
-          <p>Este Back Office no administra planes, suscripciones ni cargos de servicio. No se muestran importes, facturas o fechas de cobro de otra plataforma.</p>
-        </div>
-      </div>
-    </section>
-
     <section v-else-if="pageId === 'receipt-settings'" class="back-office-data-card">
       <div class="back-office-data-card-heading">
         <div><h3>Configuración de recibos</h3><span>Plantilla por sucursal</span></div>
@@ -8342,19 +8420,19 @@ async function downloadSalesByTaxCsv() {
       <p v-if="receiptSettings.error" class="back-office-data-error" role="alert">{{ receiptSettings.error }}</p>
       <div class="back-office-tax-rate-form">
         <label><span>Tienda</span>
-          <select v-model.number="receiptStoreIdDraft" :disabled="receiptSettings.loading || receiptSettings.actionLoading" @change="loadReceiptDraftStore">
+          <BackOfficeSearchSelect v-model.number="receiptStoreIdDraft" :disabled="receiptSettings.loading || receiptSettings.actionLoading" @change="loadReceiptDraftStore">
             <option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
       </div>
       <div v-if="isAdmin" class="back-office-tax-rate-form">
         <label><span>Cabecera (máx. 500)</span><input v-model="receiptDraft.header" type="text" maxlength="500" :disabled="receiptSettings.loading || receiptSettings.actionLoading"></label>
         <label><span>Pie de página (máx. 500)</span><input v-model="receiptDraft.footer" type="text" maxlength="500" :disabled="receiptSettings.loading || receiptSettings.actionLoading"></label>
         <label><span>Idioma del recibo</span>
-          <select v-model="receiptDraft.language" :disabled="receiptSettings.loading || receiptSettings.actionLoading">
+          <BackOfficeSearchSelect v-model="receiptDraft.language" :disabled="receiptSettings.loading || receiptSettings.actionLoading">
             <option value="es">Español</option>
             <option value="en">English</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <label><span><input v-model="receiptDraft.showCustomer" type="checkbox" :disabled="receiptSettings.loading || receiptSettings.actionLoading"> Mostrar información del cliente</span></label>
         <label><span><input v-model="receiptDraft.showNotes" type="checkbox" :disabled="receiptSettings.loading || receiptSettings.actionLoading"> Mostrar comentarios</span></label>
@@ -8435,7 +8513,7 @@ async function downloadSalesByTaxCsv() {
 
     <section v-else-if="pageId === 'app-logs' && isAdmin" class="back-office-data-card">
       <div class="back-office-data-card-heading">
-        <div><h3>Errores de la app</h3><span>{{ appErrorLogs.length }} registros recientes</span></div>
+        <div><h3>Errores de la app</h3><span>{{ filteredAppErrorLogs.length }} de {{ appErrorLogs.length }} registros recientes</span></div>
         <button type="button" class="back-office-action-secondary" :disabled="appErrorLogsLoading" @click="emit('loadAppErrorLogs')">
           {{ appErrorLogsLoading ? "Consultando…" : "Actualizar" }}
         </button>
@@ -8445,7 +8523,7 @@ async function downloadSalesByTaxCsv() {
       <p v-else-if="appErrorLogsLoading" class="back-office-data-note" role="status">Cargando logs…</p>
       <p v-else-if="appErrorLogs.length === 0" class="back-office-data-note">No hay errores registrados.</p>
       <div v-else class="back-office-app-error-list">
-        <article v-for="entry in appErrorLogs" :key="entry.id" class="back-office-app-error">
+        <article v-for="entry in filteredAppErrorLogs" :key="entry.id" class="back-office-app-error">
           <header>
             <div><strong>{{ entry.source }}</strong><span>{{ entry.platform === "android" ? "Android" : "Web" }}</span></div>
             <time :datetime="entry.createdAt">{{ new Date(entry.createdAt).toLocaleString() }}</time>
@@ -8458,6 +8536,7 @@ async function downloadSalesByTaxCsv() {
           </details>
         </article>
       </div>
+      <p v-if="!appErrorLogsLoading && appErrorLogs.length > 0 && filteredAppErrorLogs.length === 0" class="back-office-data-empty">No hay registros que coincidan con la búsqueda.</p>
     </section>
 
     <section v-else-if="pageId === 'kitchen-printers'" class="back-office-data-card">
@@ -8469,10 +8548,10 @@ async function downloadSalesByTaxCsv() {
       <div v-for="(printer, index) in kitchenPrintersDraft" :key="index" class="back-office-config-line">
         <label><span>Nombre de impresora</span><input v-model="printer.name" type="text" maxlength="60" placeholder="Cocina"></label>
         <label><span>Categoría (opcional)</span>
-          <select v-model="printer.categoryName">
+          <BackOfficeSearchSelect v-model="printer.categoryName">
             <option :value="null">Todas las categorías</option>
             <option v-for="category in categories" :key="category" :value="category">{{ category }}</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <button v-if="can('manage_printers')" type="button" class="back-office-row-action danger" @click="kitchenPrintersDraft.splice(index, 1)">Quitar</button>
         <button v-if="printer.name.trim()" type="button" class="back-office-row-action" @click="emit('testKitchenPrinter', printer)">Probar impresión</button>
@@ -8505,7 +8584,7 @@ async function downloadSalesByTaxCsv() {
           <button type="button" class="back-office-action-secondary" :disabled="posSessionsActionLoading" @click="emit('revokeOtherPosSessions')">Cerrar demás sesiones</button>
           <button type="button" class="back-office-action-secondary" :disabled="posSessionsLoading" @click="emit('loadPosSessions')">Actualizar</button>
         </div>
-        <div v-for="session in (Array.isArray(posSessions) ? posSessions : [])" :key="session.id" class="back-office-data-row">
+        <div v-for="session in filteredPosSessions" :key="session.id" class="back-office-data-row">
           <b>{{ session.displayName }}{{ session.current ? " · Esta sesión" : "" }}</b>
           <span>{{ session.userName }} ({{ session.username }})</span>
           <span>{{ session.storeName || "Sucursal no registrada" }}</span>
@@ -8513,7 +8592,7 @@ async function downloadSalesByTaxCsv() {
           <small>Expira: {{ formatDate(session.expiresAt) }}</small>
           <button v-if="isAdmin && !session.current" type="button" class="back-office-row-action" :disabled="posSessionsActionLoading" @click="emit('revokePosSession', session.id)">Cerrar sesión</button>
         </div>
-        <p v-if="(Array.isArray(posSessions) ? posSessions : []).length === 0" class="back-office-data-empty">No hay sesiones activas de dispositivos.</p>
+        <p v-if="filteredPosSessions.length === 0" class="back-office-data-empty">{{ posSessions.length === 0 ? "No hay sesiones activas de dispositivos." : "No hay sesiones que coincidan con la búsqueda." }}</p>
       </template>
       <p v-if="!isAdmin" class="back-office-data-note">Solo los administradores pueden consultar o cerrar sesiones de dispositivos.</p>
       <p class="back-office-data-note">Estas entradas representan sesiones web iniciadas en el TPV o Back Office. No equivalen a una vinculación física de hardware ni sustituyen la configuración de impresoras.</p>
@@ -8523,50 +8602,6 @@ async function downloadSalesByTaxCsv() {
 
     <McpApprovalsPanel v-else-if="pageId === 'mcp-approvals'" :is-admin="isAdmin" />
     <McpMetricsPanel v-else-if="pageId === 'mcp-metrics' && isAdmin" />
-
-    <section v-else-if="pageId === 'apps' || pageId === 'access-keys'" class="back-office-data-card">
-      <div class="back-office-data-card-heading">
-        <div>
-          <h3>{{ pageId === "apps" ? "Aplicaciones conectadas" : "Fichas de acceso" }}</h3>
-          <span>{{ pageId === "apps" ? "Estado y alcance de conexiones externas" : "Gestión segura de credenciales de integración" }}</span>
-        </div>
-        <span class="back-office-status-pill">Vista informativa</span>
-      </div>
-      <div class="back-office-unavailable-state">
-        <span class="back-office-unavailable-mark" aria-hidden="true">i</span>
-        <div>
-          <strong>{{ pageId === "apps" ? "No hay conexiones administradas en esta vista" : "No se administran fichas desde este panel" }}</strong>
-          <p v-if="pageId === 'apps'">La conexión OAuth de Loyverse se gestiona por separado y es de solo lectura. Las aprobaciones y métricas MCP también permanecen en sus propias secciones.</p>
-          <p v-else>Por seguridad, esta vista no guarda ni revela tokens personales. Las credenciales y permisos MCP se gestionan mediante su configuración dedicada.</p>
-        </div>
-      </div>
-    </section>
-
-    <section v-else-if="pageId === 'community'" class="back-office-data-card">
-      <h3>Comunidad</h3>
-      <p class="back-office-data-note">Conecta con la comunidad en el destino aprobado por el administrador del sistema.</p>
-      <a v-if="communityUrl" class="back-office-action-primary back-office-community-link" :href="communityUrl" target="_blank" rel="noopener noreferrer">
-        Abrir comunidad
-      </a>
-      <p v-else class="back-office-data-note">No hay una dirección HTTPS configurada. Define VITE_COMMUNITY_URL en el entorno de compilación para habilitar el acceso.</p>
-    </section>
-
-    <section v-else-if="pageId === 'help-center' || pageId === 'live-chat'" class="back-office-data-card">
-      <div class="back-office-data-card-heading">
-        <div>
-          <h3>{{ pageId === "help-center" ? "Centro de asistencia" : "Chat en vivo" }}</h3>
-          <span>Recursos de soporte</span>
-        </div>
-        <span class="back-office-status-pill">No conectado</span>
-      </div>
-      <div class="back-office-unavailable-state">
-        <span class="back-office-unavailable-mark" aria-hidden="true">{{ pageId === "help-center" ? "?" : "…" }}</span>
-        <div>
-          <strong>{{ pageId === "help-center" ? "No hay un centro de ayuda configurado" : "El chat en vivo no está conectado" }}</strong>
-          <p>Esta instalación no abre servicios externos desde esta vista. Contacta al administrador para habilitar un destino de soporte aprobado.</p>
-        </div>
-      </div>
-    </section>
 
     <section v-else class="back-office-data-card">
       <h3>{{ pageId }}</h3>
@@ -8578,6 +8613,84 @@ async function downloadSalesByTaxCsv() {
 <style scoped>
 .back-office-data {
   margin-top: 20px;
+}
+
+.back-office-filter-guide {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 14px 16px;
+  border: 1px solid #cfe4e1;
+  border-radius: 10px;
+  background: linear-gradient(120deg, #f3fbf9, #fff 68%);
+}
+
+.back-office-filter-guide header > div {
+  display: grid;
+  gap: 4px;
+}
+
+.back-office-filter-guide header span {
+  color: var(--green-dark);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.back-office-filter-guide header strong {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.back-office-filter-guide ol {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.back-office-filter-guide li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.back-office-filter-guide li > span {
+  display: grid;
+  flex: 0 0 22px;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--green-light);
+  color: var(--green-dark);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.back-office-filter-guide li div {
+  display: grid;
+  gap: 2px;
+}
+
+.back-office-filter-guide li b {
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.back-office-filter-guide li small {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
 }
 
 .back-office-filters {
@@ -9696,12 +9809,6 @@ async function downloadSalesByTaxCsv() {
   opacity: 0.55;
 }
 
-.back-office-community-link {
-  display: inline-flex;
-  align-items: center;
-  text-decoration: none;
-}
-
 .back-office-payment-method-option {
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr) auto;
@@ -10733,6 +10840,14 @@ button.back-office-receipt-row:hover {
   .back-office-data,
   .back-office-data-section {
     min-width: 0;
+  }
+
+  .back-office-filter-guide ol {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .back-office-filter-guide li {
+    align-items: center;
   }
 
   .back-office-data {

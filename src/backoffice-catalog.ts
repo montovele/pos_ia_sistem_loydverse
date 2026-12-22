@@ -71,8 +71,6 @@ export const backOfficeSections: readonly BackOfficeSection[] = [
     label: "Integraciones",
     pages: [
       { id: "loyverse-sync", label: "Loyverse" },
-      { id: "apps", label: "Apps" },
-      { id: "access-keys", label: "Fichas de acceso" },
       { id: "mcp-approvals", label: "Aprobaciones MCP" },
       { id: "mcp-metrics", label: "Métricas MCP" }
     ]
@@ -82,7 +80,6 @@ export const backOfficeSections: readonly BackOfficeSection[] = [
     label: "Configuración",
     pages: [
       { id: "features", label: "Funciones" },
-      { id: "billing-subscriptions", label: "Facturación y suscripciones" },
       { id: "payment-methods", label: "Métodos de pago" },
       { id: "loyalty", label: "Lealtad" },
       { id: "settings-taxes", label: "Impuestos" },
@@ -93,15 +90,6 @@ export const backOfficeSections: readonly BackOfficeSection[] = [
       { id: "order-type", label: "Tipo de pedido" },
       { id: "stores", label: "Tiendas" },
       { id: "pos-devices", label: "Dispositivos TPV" }
-    ]
-  },
-  {
-    id: "help",
-    label: "Ayuda",
-    pages: [
-      { id: "help-center", label: "Centro de asistencia" },
-      { id: "community", label: "Comunidad" },
-      { id: "live-chat", label: "Chat en vivo" }
     ]
   },
   {

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BackOfficeView from "./components/BackOfficeView.vue";
+import BackOfficeSearchSelect from "./components/BackOfficeSearchSelect.vue";
 import GlobalLoader from "./components/GlobalLoader.vue";
 import coffeeProductArt from "./assets/product-defaults/coffee.svg";
 import drinkProductArt from "./assets/product-defaults/drinks.svg";
@@ -9,6 +10,7 @@ import dessertProductArt from "./assets/product-defaults/dessert.svg";
 import defaultProductArt from "./assets/product-defaults/default.svg";
 import { productArtworkForCategory } from "./product-art";
 import { reportHandledApplicationError } from "./app-error-logger";
+import { canOpenView } from "./ai-availability";
 import { filterPosProducts, resolvePosSearchResult } from "./pos-catalog-utils";
 import { convertCurrencyAmount, currencyMultiplier } from "./pos-currency-utils";
 import {
@@ -289,6 +291,7 @@ function applyWorkspaceAccess(access: { posAccess: boolean; backOfficeAccess: bo
 
 function selectView(view: typeof activeView.value) {
   if (authUser.value?.posMode && !isPosWorkspaceView(view)) return;
+  if (!canOpenView(view, officeConnectionStatus.value)) return;
   const allowed = isPosWorkspaceView(view) ? workspaceAccess.value.posAccess : workspaceAccess.value.backOfficeAccess;
   if (!allowed) {
     showToast(`Tu perfil no tiene acceso al ${isPosWorkspaceView(view) ? "TPV" : "Back Office"}.`);
@@ -840,6 +843,7 @@ const officeAnswerElement = ref<HTMLElement|null>(null);
 const officeModels = ref<OfficeModel[]>([]);
 const officeModelError = ref("");
 const officeConnectionStatus = ref<"checking"|"connected"|"unavailable">("checking");
+const localAiAvailable = computed(() => officeConnectionStatus.value === "connected");
 const officeConnectionError = ref("");
 const officeSourceError = ref("");
 const officeQueryError = ref("");
@@ -1521,6 +1525,9 @@ async function loadOfficeData() {
     officeConnectionError.value = statusResult.reason instanceof Error
       ? statusResult.reason.message
       : "No se pudo consultar el estado de Centro de Control IA.";
+  }
+  if (!canOpenView(activeView.value, officeConnectionStatus.value)) {
+    activeView.value = "back-office";
   }
 
   if (sourcesResult.status === "fulfilled") {
@@ -8914,10 +8921,10 @@ onBeforeUnmount(() => {
           </div>
           <label>
             <span>Sucursal</span>
-            <select v-model.number="loginForm.storeId" name="storeId" required :disabled="publicStoresLoading || publicStores.length === 0" @change="loginStoreChanged">
+            <BackOfficeSearchSelect v-model.number="loginForm.storeId" name="storeId" required :disabled="publicStoresLoading || publicStores.length === 0" @change="loginStoreChanged">
               <option :value="null" disabled>Selecciona una sucursal</option>
               <option v-for="store in publicStores" :key="store.id" :value="store.id">{{ store.name }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <template v-if="loginMode === 'account'">
             <label>
@@ -8932,10 +8939,10 @@ onBeforeUnmount(() => {
           <template v-else>
             <label>
               <span>Cajero</span>
-              <select v-model.number="selectedPinCashierId" required :disabled="pinCashiersLoading || pinCashiers.length === 0" @change="clearCashierPin">
+              <BackOfficeSearchSelect v-model.number="selectedPinCashierId" required :disabled="pinCashiersLoading || pinCashiers.length === 0" @change="clearCashierPin">
                 <option :value="null" disabled>Selecciona tu usuario</option>
                 <option v-for="cashier in pinCashiers" :key="cashier.id" :value="cashier.id">{{ cashier.name }}</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label>
               <span>PIN de acceso al POS</span>
@@ -8989,7 +8996,7 @@ onBeforeUnmount(() => {
         <div v-if="workspaceAccess.backOfficeAccess" class="side-nav-group">
           <span class="side-nav-label">ANÁLISIS</span>
           <button class="side-link" aria-label="Reportes" title="Reportes" :class="{ active: activeView === 'reports' }" type="button" @click="selectView('reports')"><span class="nav-icon report-nav-icon"></span><span>Reportes</span></button>
-          <button class="side-link" aria-label="Métricas predictivas" title="Métricas predictivas" :class="{ active: activeView === 'forecasts' }" type="button" @click="selectView('forecasts')"><span class="nav-icon forecast-nav-icon"></span><span>Métricas predictivas</span></button>
+          <button v-if="localAiAvailable" class="side-link" aria-label="Métricas predictivas" title="Métricas predictivas" :class="{ active: activeView === 'forecasts' }" type="button" @click="selectView('forecasts')"><span class="nav-icon forecast-nav-icon"></span><span>Métricas predictivas</span></button>
         </div>
         <div v-if="workspaceAccess.backOfficeAccess" class="side-nav-group">
           <span class="side-nav-label">BACK OFFICE LOCAL</span>
@@ -8997,8 +9004,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="workspaceAccess.backOfficeAccess" class="side-nav-group">
           <span class="side-nav-label">HERRAMIENTAS</span>
-          <button class="side-link" aria-label="Asistente de IA" title="Asistente de IA" type="button" :class="{ active: activeView === 'integrations' }" @click="selectView('integrations')"><span class="nav-icon integration-nav-icon"></span><span>Asistente de IA</span></button>
-          <button class="side-link" aria-label="IA Back Office" title="IA Back Office" type="button" :class="{ active: activeView === 'backoffice-ai' }" @click="selectView('backoffice-ai')"><span class="nav-icon back-office-nav-icon"></span><span>IA Back Office</span></button>
+          <button v-if="localAiAvailable" class="side-link" aria-label="Asistente de IA" title="Asistente de IA" type="button" :class="{ active: activeView === 'integrations' }" @click="selectView('integrations')"><span class="nav-icon integration-nav-icon"></span><span>Asistente de IA</span></button>
+          <button v-if="localAiAvailable" class="side-link" aria-label="IA Back Office" title="IA Back Office" type="button" :class="{ active: activeView === 'backoffice-ai' }" @click="selectView('backoffice-ai')"><span class="nav-icon back-office-nav-icon"></span><span>IA Back Office</span></button>
           <button v-if="authUser?.role === 'admin'" class="side-link" aria-label="Respaldos" title="Respaldos" :class="{ active: activeView === 'backups' }" type="button" @click="selectView('backups')"><span class="nav-icon backup-nav-icon"></span><span>Respaldos</span></button>
           <button v-if="authUser?.role === 'admin'" class="side-link" aria-label="Configuración" title="Configuración" :class="{ active: activeView === 'settings' }" type="button" @click="selectView('settings')"><span class="nav-icon settings-nav-icon"></span><span>Configuración</span></button>
           <button v-if="authUser" class="side-link" aria-label="Impresión móvil" title="Impresión móvil" :class="{ active: activeView === 'print-downloads' }" type="button" @click="selectView('print-downloads')"><span class="nav-icon download-nav-icon"></span><span>Impresión móvil</span></button>
@@ -9008,9 +9015,9 @@ onBeforeUnmount(() => {
         <label v-if="!authUser?.posMode" class="store-button">
           <span class="store-dot"></span>
           <span class="store-button-copy"><b>{{ activeStore?.name || 'Mi sucursal' }}</b><small>Cambiar de sucursal</small></span>
-          <select class="store-button-select" aria-label="Cambiar sucursal" :value="selectedStoreId" :disabled="stores.length < 2 || inventoryImportBusy" @change="changeStore">
+          <BackOfficeSearchSelect class="store-button-select" aria-label="Cambiar sucursal" :value="selectedStoreId" :disabled="stores.length < 2 || inventoryImportBusy" @change="changeStore">
             <option v-for="store in stores" :key="store.id" :value="store.id">{{ store.name }}</option>
-          </select>
+          </BackOfficeSearchSelect>
           <span class="chevron">⌄</span>
         </label>
         <div v-else class="pos-mode-store"><span class="store-dot"></span><span><b>{{ activeStore?.name || 'Mi sucursal' }}</b><small>Modo punto de venta</small></span></div>
@@ -9149,6 +9156,7 @@ onBeforeUnmount(() => {
       <section class="pos-content">
         <BackOfficeView
           v-if="activeView === 'back-office'"
+          :local-ai-available="localAiAvailable"
           :products="products"
           :categories="categories.filter(category => category !== 'All')"
           :category-colors="categoryColors"
@@ -9349,9 +9357,9 @@ onBeforeUnmount(() => {
           </div>
           <label class="summary-row tax-row order-type-selector">
             <span>Tipo de pedido</span>
-            <select v-model="selectedOrderType">
+            <BackOfficeSearchSelect v-model="selectedOrderType">
               <option v-for="orderType in orderTypes" :key="orderType" :value="orderType">{{ orderType }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <div class="cart-items">
             <div v-if="cart.length === 0" class="empty-cart"><span class="empty-bag"></span><p>No hay artículos seleccionados</p></div>
@@ -9398,12 +9406,12 @@ onBeforeUnmount(() => {
             <button class="discount-row" type="button" @click="toggleDiscount"><span>{{ selectedDiscountRule?.name || 'Descuento manual (10%)' }}</span><strong>{{ money(discountAmount) }}</strong></button>
             <label v-if="applicableDiscounts.length" class="summary-row tax-row discount-catalog-row">
               <span>Descuento del catálogo</span>
-              <select v-model="discountSelection">
+              <BackOfficeSearchSelect v-model="discountSelection">
                 <option value="">No aplicar</option>
                 <option v-for="rule in applicableDiscounts" :key="rule.id" :value="String(rule.id)">
                   {{ rule.name }} · {{ rule.value === null ? 'Importe manual' : rule.discountType === 'percentage' ? `${rule.value}%` : money(rule.value) }}
                 </option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <label v-if="selectedDiscountRule?.value === null" class="summary-row tax-row">
               <span>Importe del descuento</span>
@@ -9505,10 +9513,10 @@ onBeforeUnmount(() => {
               <div v-if="inventoryImportHeaders.length" class="inventory-import-mapping">
                 <label v-for="field in inventoryImportFields" :key="field.key">
                   <span>{{ field.label }}<i v-if="field.required"> · obligatorio</i></span>
-                  <select v-model="inventoryImportMapping[field.key]" :disabled="inventoryImportBusy" @change="handleInventoryImportMappingChange">
+                  <BackOfficeSearchSelect v-model="inventoryImportMapping[field.key]" :disabled="inventoryImportBusy" @change="handleInventoryImportMappingChange">
                     <option value="">— Selecciona encabezado —</option>
                     <option v-for="header in inventoryImportHeaders" :key="header" :value="header">{{ header }}</option>
-                  </select>
+                  </BackOfficeSearchSelect>
                 </label>
               </div>
               <p v-else class="inventory-import-empty">Carga un archivo para mostrar los encabezados.</p>
@@ -9938,10 +9946,10 @@ onBeforeUnmount(() => {
             <h3>Tipo de moneda</h3>
             <p>Selecciona la moneda principal. Se consultará una cotización en línea y se convertirán los precios vigentes de productos, variantes y modificadores antes de aplicarla.</p>
             <label class="backup-time-field" for="system-currency">Moneda del sistema
-              <select id="system-currency" v-model="systemCurrencySelection" class="system-currency-select" :disabled="currencyQuoteLoading || systemCurrencySaving" @change="loadCurrencyQuote">
+              <BackOfficeSearchSelect id="system-currency" aria-label="Moneda del sistema" v-model="systemCurrencySelection" class="system-currency-select" :disabled="currencyQuoteLoading || systemCurrencySaving" @change="loadCurrencyQuote">
                 <option value="MXN">MXN — Peso mexicano</option>
                 <option value="USD">USD — Dólar estadounidense</option>
-              </select>
+              </BackOfficeSearchSelect>
             </label>
             <div v-if="systemCurrencySelection === systemCurrency" class="system-currency-guidance" role="status">
               <b>No hay cambios pendientes</b>
@@ -9990,7 +9998,7 @@ onBeforeUnmount(() => {
           <div v-if="currentShift.shift" class="shift-actions">
             <article class="shift-cash-form">
               <div><b>Movimiento de efectivo</b><small>Registra el efectivo que entra o sale de la caja.</small></div>
-              <label>Tipo<select v-model="cashMovementForm.type"><option value="cash_in">Entrada de efectivo</option><option value="cash_out">Retiro de efectivo</option></select></label>
+              <label>Tipo<BackOfficeSearchSelect v-model="cashMovementForm.type"><option value="cash_in">Entrada de efectivo</option><option value="cash_out">Retiro de efectivo</option></BackOfficeSearchSelect></label>
               <label>Monto ({{ currentShift.shift.currency }})<input v-model.number="cashMovementForm.amount" type="number" min="0.01" step="0.01"></label>
               <label>Motivo<input v-model="cashMovementForm.reason" type="text" maxlength="200" placeholder="Motivo (opcional)"></label>
               <button type="button" class="primary-button" @click="saveCashMovement">Registrar movimiento</button>
@@ -10404,12 +10412,12 @@ onBeforeUnmount(() => {
             <h3>Información del artículo</h3>
             <div class="product-form-grid">
               <label class="product-form-wide"><span>Nombre</span><input v-model="itemForm.name" type="text" maxlength="80" placeholder="Nombre del artículo" required></label>
-              <label><span>Categoría</span><select v-model="itemForm.category"><option value="">Sin categoría</option><option v-for="category in availableCategories" :key="category" :value="category">{{ categoryLabel(category) }}</option></select></label>
-              <label><span>Unidad de venta / inventario</span><select v-model="itemForm.unitCode" :disabled="itemForm.id !== null"><option v-for="unit in PRODUCT_UNITS" :key="unit.code" :value="unit.code">{{ unit.label }}</option></select></label>
+              <label><span>Categoría</span><BackOfficeSearchSelect v-model="itemForm.category"><option value="">Sin categoría</option><option v-for="category in availableCategories" :key="category" :value="category">{{ categoryLabel(category) }}</option></BackOfficeSearchSelect></label>
+              <label><span>Unidad de venta / inventario</span><BackOfficeSearchSelect v-model="itemForm.unitCode" :disabled="itemForm.id !== null"><option v-for="unit in PRODUCT_UNITS" :key="unit.code" :value="unit.code">{{ unit.label }}</option></BackOfficeSearchSelect></label>
               <label v-if="itemForm.variablePrice"><span>Precio</span><input type="text" value="Se captura en cada venta" readonly></label>
               <label v-else><span>Precio por {{ measurementUnitLabel(itemForm.unitCode) }} · {{ systemCurrency }}</span><input v-model.number="itemForm.price" type="number" min="0" step="0.01" required></label>
               <label class="product-form-wide"><span>REF / SKU</span><input v-model="itemForm.sku" type="text" maxlength="80" placeholder="Identificador opcional"></label>
-              <label><span>Empaque alternativo</span><select v-model="itemForm.packageUnitCode"><option value="">Sin empaque</option><option v-for="unit in PACKAGE_UNITS" :key="unit.code" :value="unit.code">{{ unit.label }}</option></select></label>
+              <label><span>Empaque alternativo</span><BackOfficeSearchSelect v-model="itemForm.packageUnitCode"><option value="">Sin empaque</option><option v-for="unit in PACKAGE_UNITS" :key="unit.code" :value="unit.code">{{ unit.label }}</option></BackOfficeSearchSelect></label>
               <label v-if="itemForm.packageUnitCode"><span>{{ itemForm.packageUnitCode }} contiene ({{ measurementUnitLabel(itemForm.unitCode) }})</span><input v-model.number="itemForm.packageFactor" type="number" min="0.00001" step="0.00001" required></label>
             </div>
             <p class="product-editor-note">Las unidades compatibles se convierten automáticamente. La unidad base no se puede cambiar al editar un artículo.</p>
@@ -10520,8 +10528,8 @@ onBeforeUnmount(() => {
     <section class="small-modal" role="dialog" aria-modal="true" aria-label="Recibir inventario">
       <header><h2>Recibir inventario</h2><button type="button" @click="inventoryReceiptOpen = false">×</button></header>
       <div class="form-grid">
-        <label><span>Producto</span><select v-model.number="inventoryReceiptForm.productId" required @change="inventoryReceiptForm.unitCode = products.find(product => product.id === inventoryReceiptForm.productId)?.unitCode || 'piece'"><option v-for="product in products" :key="product.id" :value="product.id">{{ product.name }} · {{ formatQuantity(product.stock) }} {{ measurementUnitLabel(product.unitCode) }} en existencia</option></select></label>
-        <label><span>Unidad de entrada</span><select v-model="inventoryReceiptForm.unitCode"><option v-for="unit in productInputUnits(inventoryReceiptForm.productId)" :key="unit.code" :value="unit.code">{{ unit.label }}</option></select></label>
+        <label><span>Producto</span><BackOfficeSearchSelect v-model.number="inventoryReceiptForm.productId" required @change="inventoryReceiptForm.unitCode = products.find(product => product.id === inventoryReceiptForm.productId)?.unitCode || 'piece'"><option v-for="product in products" :key="product.id" :value="product.id">{{ product.name }} · {{ formatQuantity(product.stock) }} {{ measurementUnitLabel(product.unitCode) }} en existencia</option></BackOfficeSearchSelect></label>
+        <label><span>Unidad de entrada</span><BackOfficeSearchSelect v-model="inventoryReceiptForm.unitCode"><option v-for="unit in productInputUnits(inventoryReceiptForm.productId)" :key="unit.code" :value="unit.code">{{ unit.label }}</option></BackOfficeSearchSelect></label>
         <label><span>Cantidad recibida</span><input v-model.number="inventoryReceiptForm.quantity" type="number" min="0.00001" max="1000000" :step="quantityStep(inventoryReceiptForm.unitCode)" required></label>
         <label><span>Costo por {{ measurementUnitLabel(inventoryReceiptForm.unitCode) }} (opcional)</span><input v-model.number="inventoryReceiptForm.unitCost" type="number" min="0" step="0.01" placeholder="0.00"></label>
         <label><span>Proveedor (opcional)</span><input v-model="inventoryReceiptForm.supplier" type="text" maxlength="120"></label>
@@ -10622,7 +10630,7 @@ onBeforeUnmount(() => {
         <label><span>Nombre de usuario</span><input v-model="employeeForm.username" type="text" maxlength="32" autocomplete="username" required></label>
         <label v-if="authUser?.role === 'admin'">
           <span>Perfil de acceso</span>
-          <select
+          <BackOfficeSearchSelect
             :value="employeeForm.accessRoleId || employeeForm.role"
             @change="setEmployeeAccessRole(($event.target as HTMLSelectElement).value)"
           >
@@ -10636,7 +10644,7 @@ onBeforeUnmount(() => {
             >
               {{ role.name }} · base {{ roleLabel(role.baseRole) }}
             </option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <label v-else><span>Perfil de acceso</span><input type="text" :value="employeeAccessRoleLabel()" disabled></label>
         <label><span>{{ employeeForm.id ? 'Nueva contraseña (opcional)' : 'Contraseña' }}</span><input v-model="employeeForm.password" type="password" minlength="12" maxlength="128" :required="!employeeForm.id" autocomplete="new-password"></label>
@@ -10674,10 +10682,10 @@ onBeforeUnmount(() => {
         </label>
         <label>
           <span>Tipo de descuento</span>
-          <select v-model="discountDefinitionForm.discountType">
+          <BackOfficeSearchSelect v-model="discountDefinitionForm.discountType">
             <option value="percentage">Porcentaje</option>
             <option value="amount">Cantidad</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <label>
           <span>Valor (opcional)</span>
@@ -10784,9 +10792,9 @@ onBeforeUnmount(() => {
       <div class="form-grid">
         <label>
           <span>Motivo</span>
-          <select v-model="inventoryAdjustForm.reason">
+          <BackOfficeSearchSelect v-model="inventoryAdjustForm.reason">
             <option v-for="reason in inventoryAdjustmentReasons" :key="reason.code" :value="reason.code">{{ reason.label }}</option>
-          </select>
+          </BackOfficeSearchSelect>
         </label>
         <label><span>Tienda</span><input :value="activeStore?.name || 'Sucursal activa'" readonly></label>
         <label class="stock-adjustment-notes"><span>Anotaciones · {{ inventoryAdjustForm.notes.length }} / 500</span><textarea v-model="inventoryAdjustForm.notes" maxlength="500" rows="2"></textarea></label>
@@ -10796,7 +10804,7 @@ onBeforeUnmount(() => {
         <div v-for="(line, index) in inventoryAdjustForm.lines" :key="line.key" class="stock-adjustment-line">
           <label>
             <span>Artículo</span>
-            <select v-model.number="line.productId" required @change="updateAdjustmentLineProduct(line)">
+            <BackOfficeSearchSelect v-model.number="line.productId" required @change="updateAdjustmentLineProduct(line)">
               <option :value="0" disabled>Selecciona un artículo</option>
               <option
                 v-for="product in products"
@@ -10806,13 +10814,13 @@ onBeforeUnmount(() => {
               >
                 {{ product.name }} · {{ formatQuantity(product.stock) }} {{ measurementUnitLabel(product.unitCode) }} en stock
               </option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label>
             <span>Unidad</span>
-            <select v-model="line.unitCode" :disabled="!line.productId">
+            <BackOfficeSearchSelect v-model="line.unitCode" :disabled="!line.productId">
               <option v-for="unit in productInputUnits(line.productId)" :key="unit.code" :value="unit.code">{{ unit.label }}</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <label>
             <span>{{ inventoryAdjustmentReasons.find((reason) => reason.code === inventoryAdjustForm.reason)?.quantityLabel }}</span>
@@ -10958,14 +10966,14 @@ onBeforeUnmount(() => {
     <section class="small-modal" role="dialog" aria-modal="true" aria-label="Crear orden de compra">
       <header><h2>Crear orden de compra</h2><button type="button" @click="purchaseOrderOpen = false">×</button></header>
       <div class="form-grid">
-        <label><span>Proveedor</span><select v-model.number="purchaseOrderForm.supplierId"><option v-for="supplier in suppliers" :key="supplier.id" :value="supplier.id">{{ supplier.name }}</option></select></label>
+        <label><span>Proveedor</span><BackOfficeSearchSelect v-model.number="purchaseOrderForm.supplierId"><option v-for="supplier in suppliers" :key="supplier.id" :value="supplier.id">{{ supplier.name }}</option></BackOfficeSearchSelect></label>
         <label><span>Sucursal de destino</span><input :value="activeStore?.name || 'Sucursal actual'" readonly></label>
         <label><span>Referencia</span><input v-model="purchaseOrderForm.reference" type="text" maxlength="80"></label>
         <label><span>Notas</span><input v-model="purchaseOrderForm.notes" type="text" maxlength="1000"></label>
       </div>
       <div class="refund-line-list">
         <label v-for="(line, index) in purchaseOrderForm.lines" :key="index">
-          <select v-model.number="line.productId"><option v-for="product in products" :key="product.id" :value="product.id">{{ product.name }} · {{ measurementUnitLabel(product.unitCode) }}</option></select>
+          <BackOfficeSearchSelect v-model.number="line.productId" :aria-label="`Artículo ${index + 1}`"><option v-for="product in products" :key="product.id" :value="product.id">{{ product.name }} · {{ measurementUnitLabel(product.unitCode) }}</option></BackOfficeSearchSelect>
           <input v-model.number="line.quantity" type="number" min="0.00001" :step="quantityStep(products.find(product => product.id === line.productId)?.unitCode)" aria-label="Cantidad solicitada">
           <input v-model.number="line.unitCost" type="number" min="0" step="0.01" aria-label="Costo unitario estimado">
         </label>
@@ -10980,7 +10988,7 @@ onBeforeUnmount(() => {
       <header><h2>Crear traspaso de inventario</h2><button type="button" @click="transferOpen = false">×</button></header>
       <div class="form-grid">
         <label><span>Sucursal de origen</span><input :value="activeStore?.name || 'Sucursal actual'" readonly></label>
-        <label><span>Sucursal de destino</span><select v-model.number="transferForm.destinationStoreId" @change="handleTransferDestinationChange"><option v-for="store in stores.filter(candidate => candidate.id !== selectedStoreId)" :key="store.id" :value="store.id">{{ store.name }}</option></select></label>
+        <label><span>Sucursal de destino</span><BackOfficeSearchSelect v-model.number="transferForm.destinationStoreId" @change="handleTransferDestinationChange"><option v-for="store in stores.filter(candidate => candidate.id !== selectedStoreId)" :key="store.id" :value="store.id">{{ store.name }}</option></BackOfficeSearchSelect></label>
         <label><span>Fecha del traspaso</span><input v-model="transferForm.transferDate" type="date" required></label>
         <label><span>Referencia</span><input v-model="transferForm.reference" type="text" maxlength="80"></label>
         <label><span>Notas</span><input v-model="transferForm.notes" type="text" maxlength="1000"></label>
@@ -10994,7 +11002,7 @@ onBeforeUnmount(() => {
       <p v-else class="form-help">Las existencias son una referencia del momento de consulta. Al enviar se volverán a validar en el servidor.</p>
       <div class="refund-line-list">
         <label v-for="(line, index) in transferForm.lines" :key="index">
-          <select v-model.number="line.productId"><option v-for="product in products" :key="product.id" :value="product.id" :disabled="transferForm.lines.some((candidate, otherIndex) => otherIndex !== index && candidate.productId === product.id)">{{ product.name }} · {{ measurementUnitLabel(product.unitCode) }}</option></select>
+          <BackOfficeSearchSelect v-model.number="line.productId" :aria-label="`Artículo ${index + 1}`"><option v-for="product in products" :key="product.id" :value="product.id" :disabled="transferForm.lines.some((candidate, otherIndex) => otherIndex !== index && candidate.productId === product.id)">{{ product.name }} · {{ measurementUnitLabel(product.unitCode) }}</option></BackOfficeSearchSelect>
           <input v-model.number="line.quantity" type="number" min="0.00001" :step="quantityStep(products.find(product => product.id === line.productId)?.unitCode)" aria-label="Cantidad para traspasar">
           <small v-if="transferStockFor(line.productId)">Origen: {{ formatQuantity(transferStockFor(line.productId)!.sourceStock) }} · Destino: {{ formatQuantity(transferStockFor(line.productId)!.destinationStock) }}</small>
           <button type="button" class="back-office-transfer-remove-line" :aria-label="`Quitar ${products.find(product => product.id === line.productId)?.name || 'artículo'}`" @click="removeTransferLine(index)">Quitar</button>
@@ -11158,10 +11166,10 @@ onBeforeUnmount(() => {
               <label class="split-payment-amount">
                 <span>Monto</span>
                 <span class="checkout-inline-input"><i>{{ payment.currency }}</i><input v-model.number="payment.amount" type="number" min="0.01" step="0.01" inputmode="decimal" :aria-label="`Monto en ${paymentLabel(payment.method)} (${payment.currency})`"></span>
-                <select :value="payment.currency" :aria-label="`Moneda de ${paymentLabel(payment.method)}`" @change="changeSplitPaymentCurrency(payment, ($event.target as HTMLSelectElement).value as CurrencyCode)">
+                <BackOfficeSearchSelect :value="payment.currency" :aria-label="`Moneda de ${paymentLabel(payment.method)}`" @change="changeSplitPaymentCurrency(payment, ($event.target as HTMLSelectElement).value as CurrencyCode)">
                   <option :value="systemCurrency">{{ systemCurrency }} · principal</option>
                   <option :value="systemCurrency === 'MXN' ? 'USD' : 'MXN'" :disabled="checkoutConversionRate(systemCurrency === 'MXN' ? 'USD' : 'MXN') === null">{{ systemCurrency === 'MXN' ? 'USD' : 'MXN' }}</option>
-                </select>
+                </BackOfficeSearchSelect>
                 <small>Equivale a {{ money(convertCheckoutAmountToPrimary(payment.amount || 0, payment.currency) ?? 0) }}</small>
               </label>
               <label v-if="payment.method === 'Cash'" class="split-payment-amount">

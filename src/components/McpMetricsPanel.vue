@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import BackOfficeSearchSelect from "./BackOfficeSearchSelect.vue";
 
 type ClientSource = "environment" | "dashboard";
 type ProposalStatus = "pending" | "processing" | "approved" | "rejected" | "failed" | "expired";
@@ -225,7 +226,7 @@ onMounted(() => void loadMetrics());
       </label>
       <label>
         <span>Cliente</span>
-        <select v-model="clientFilter">
+        <BackOfficeSearchSelect v-model="clientFilter">
           <option value="">Todos los clientes</option>
           <option
             v-for="client in clientOptions"
@@ -234,7 +235,7 @@ onMounted(() => void loadMetrics());
           >
             {{ client.name }} · {{ client.source === "environment" ? "Servidor" : "Back Office" }}
           </option>
-        </select>
+        </BackOfficeSearchSelect>
       </label>
       <button type="submit" class="back-office-action-primary" :disabled="loading">Aplicar filtros</button>
     </form>

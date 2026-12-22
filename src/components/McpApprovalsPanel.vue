@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import BackOfficeSearchSelect from "./BackOfficeSearchSelect.vue";
 
 const props = defineProps<{ isAdmin: boolean }>();
 
@@ -361,10 +362,10 @@ onMounted(() => {
           </label>
           <label>
             <span>Usuario de servicio</span>
-            <select v-model.number="clientUserId" @change="resetClientGrants">
+            <BackOfficeSearchSelect v-model.number="clientUserId" @change="resetClientGrants">
               <option :value="null" disabled>Selecciona un usuario activo</option>
               <option v-for="user in config.users" :key="user.id" :value="user.id">{{ user.name }} · {{ user.username }} ({{ user.role }})</option>
-            </select>
+            </BackOfficeSearchSelect>
           </label>
           <fieldset v-if="selectedUser" class="mcp-grant-fieldset">
             <legend>Sucursales autorizadas</legend>
