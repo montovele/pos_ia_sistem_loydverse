@@ -8870,46 +8870,49 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main v-if="!authUser" class="public-landing">
+  <main v-if="!authUser" id="top" class="public-landing">
     <header class="landing-nav">
-      <a class="landing-brand" href="#" aria-label="Pandemana POS">
+      <a class="landing-brand" href="#" aria-label="dinamicStation">
         <span class="brand-symbol"><i></i><i></i><i></i><i></i></span>
-        <span>PANDEMANA <small>POINT OF SALE</small></span>
+        <span>dinamicStation <small>PUNTO DE VENTA Y GESTIÓN</small></span>
       </a>
       <nav aria-label="Navegación de la página">
-        <a href="#landing-features">El sistema</a>
+        <a href="#landing-features">Funciones</a>
+        <a href="#landing-businesses">Negocios</a>
+        <a href="#landing-faq">Preguntas</a>
+        <a class="landing-nav-cta" href="#landing-login">Iniciar sesión</a>
       </nav>
     </header>
 
     <div class="landing-main">
       <section class="landing-intro">
         <p class="landing-eyebrow"><span class="landing-status-dot" :class="{ offline: !serviceOnline }"></span>{{ serviceOnline ? 'PLATAFORMA EN LÍNEA' : 'SISTEMA DE PUNTO DE VENTA' }}</p>
-        <h1>Tu negocio,<br><em>en cada sucursal.</em></h1>
-        <p class="landing-lead">Una forma más clara de atender, administrar inventario y tomar decisiones. Todo lo que necesitas para operar, en un solo lugar.</p>
-        <div id="landing-features" class="landing-feature-list">
+        <h1>Tu negocio,<br><em>en cada detalle.</em></h1>
+        <p class="landing-lead">Vende, administra tu inventario y conoce el movimiento de tus sucursales desde una sola plataforma. Menos tareas dispersas, más claridad para operar.</p>
+        <div class="landing-feature-list">
           <article>
             <span class="landing-feature-icon">▣</span>
-            <span><b>Ventas simples</b><small>Cobra y consulta tus tickets con rapidez.</small></span>
+            <span><b>Ventas y atención</b><small>Cobra, aplica descuentos y consulta tus recibos.</small></span>
           </article>
           <article>
             <span class="landing-feature-icon">◫</span>
-            <span><b>Inventario por sucursal</b><small>Existencias y movimientos donde ocurren.</small></span>
+            <span><b>Inventario por sucursal</b><small>Controla existencias y registra movimientos.</small></span>
           </article>
           <article>
             <span class="landing-feature-icon">⌁</span>
-            <span><b>Control operativo</b><small>Turnos, compras y reportes en contexto.</small></span>
+            <span><b>Decisiones con información</b><small>Consulta reportes, equipo y clientes.</small></span>
           </article>
         </div>
         <div class="landing-system-note">
           <span class="landing-lock">✓</span>
-          <span><b>Acceso protegido</b><small>Cada cuenta entra únicamente a sus sucursales autorizadas.</small></span>
+          <span><b>Tu operación, con acceso controlado</b><small>Los permisos y las sucursales disponibles dependen de tu cuenta.</small></span>
         </div>
       </section>
 
       <section id="landing-login" class="landing-login-card" aria-labelledby="landing-login-title">
         <div class="landing-login-brand">
           <span class="brand-symbol"><i></i><i></i><i></i><i></i></span>
-          <span>PANDEMANA POS</span>
+          <span>dinamicStation</span>
         </div>
         <p class="landing-card-eyebrow">BIENVENIDO DE NUEVO</p>
         <h2 id="landing-login-title">Inicia sesión</h2>
@@ -8969,17 +8972,139 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
+    <section class="landing-capability-strip" aria-label="Funciones principales">
+      <div><span>01</span><b>Punto de venta</b><small>Ventas, recibos y reembolsos</small></div>
+      <div><span>02</span><b>Control de inventario</b><small>Existencias y abastecimiento</small></div>
+      <div><span>03</span><b>Equipo y clientes</b><small>Accesos, turnos y lealtad</small></div>
+      <div><span>04</span><b>Varias sucursales</b><small>Una vista de tu operación</small></div>
+    </section>
+
+    <section id="landing-features" class="landing-platform-section">
+      <div class="landing-section-heading">
+        <p class="landing-section-eyebrow">HERRAMIENTAS QUE TRABAJAN JUNTAS</p>
+        <h2>Todo lo que necesitas<br>para operar tu negocio</h2>
+        <p>Desde el cobro hasta el análisis de ventas: organiza las tareas diarias en un solo lugar.</p>
+      </div>
+      <div class="landing-module-grid">
+        <article class="landing-module-card">
+          <span class="landing-module-icon">▣</span>
+          <h3>Punto de venta</h3>
+          <p>Convierte tu equipo compatible en una caja ágil y fácil de usar.</p>
+          <ul><li>Emite recibos y aplica descuentos</li><li>Registra reembolsos y distintos métodos de pago</li><li>Continúa registrando ventas sin conexión</li><li>Conecta impresoras y periféricos compatibles</li></ul>
+        </article>
+        <article class="landing-module-card">
+          <span class="landing-module-icon">▰</span>
+          <h3>Pagos</h3>
+          <p>Registra los métodos de pago que utiliza tu negocio.</p>
+          <ul><li>Configura efectivo, tarjeta y otros métodos</li><li>Consulta los pagos en tus recibos y reportes</li><li>El cobro con terminal depende del proveedor y la configuración de tu negocio</li></ul>
+        </article>
+        <article class="landing-module-card">
+          <span class="landing-module-icon">▥</span>
+          <h3>Análisis de ventas</h3>
+          <p>Consulta el desempeño de tu negocio desde el Back Office.</p>
+          <ul><li>Revisa ingresos, ventas y productos destacados</li><li>Filtra información por periodo y sucursal</li><li>Consulta el historial y exporta reportes</li></ul>
+        </article>
+        <article class="landing-module-card">
+          <span class="landing-module-icon">◫</span>
+          <h3>Inventario</h3>
+          <p>Conoce tus existencias y organiza el abastecimiento.</p>
+          <ul><li>Revisa existencias y alertas de stock bajo</li><li>Registra compras y recepciones de inventario</li><li>Realiza traspasos y recuentos entre sucursales</li><li>Administra proveedores y etiquetas de productos</li></ul>
+        </article>
+        <article class="landing-module-card">
+          <span class="landing-module-icon">♙</span>
+          <h3>Gestión de empleados</h3>
+          <p>Organiza el acceso del equipo y la operación por turnos.</p>
+          <ul><li>Define perfiles y permisos</li><li>Registra entradas, salidas y horas trabajadas</li><li>Consulta ventas y actividad por empleado</li></ul>
+        </article>
+        <article class="landing-module-card">
+          <span class="landing-module-icon">♡</span>
+          <h3>Clientes y lealtad</h3>
+          <p>Conoce mejor a tus clientes y recompensa sus compras.</p>
+          <ul><li>Guarda datos e historial de compra</li><li>Consulta puntos y movimientos</li><li>Permite canjear puntos por descuentos</li></ul>
+        </article>
+        <article class="landing-module-card landing-module-card-wide">
+          <span class="landing-module-icon">⌂</span>
+          <h3>Administración de sucursales</h3>
+          <p>Supervisa varias ubicaciones desde una cuenta, con productos, empleados, clientes y existencias organizados según los permisos de cada sucursal.</p>
+          <a href="#landing-login">Accede a tu espacio <span aria-hidden="true">→</span></a>
+        </article>
+      </div>
+    </section>
+
+    <section class="landing-integrations-section">
+      <div class="landing-integration-copy">
+        <p class="landing-section-eyebrow">CONEXIONES PARA TU OPERACIÓN</p>
+        <h2>Trabaja con tus herramientas habituales</h2>
+        <p>dinamicStation incluye opciones para conectar servicios y equipos compatibles. La disponibilidad puede depender de la configuración de tu cuenta.</p>
+      </div>
+      <div class="landing-integration-list">
+        <article><span class="landing-integration-symbol">↔</span><div><h3>Sincronización opcional con Loyverse</h3><p>Importa una copia de lectura de los recursos disponibles en Loyverse. Los cambios hechos en dinamicStation no se envían de vuelta.</p></div></article>
+        <article><span class="landing-integration-symbol">▤</span><div><h3>Impresión de recibos</h3><p>Usa impresoras compatibles y clientes de impresión disponibles para Windows y Android, según el equipo instalado.</p></div></article>
+        <article><span class="landing-integration-symbol">⌘</span><div><h3>Integración con herramientas de operación</h3><p>La conexión con servicios externos se habilita y administra desde el Back Office cuando está disponible para tu organización.</p></div></article>
+      </div>
+    </section>
+
+    <section id="landing-businesses" class="landing-business-section">
+      <div class="landing-section-heading">
+        <p class="landing-section-eyebrow">DISEÑADO PARA NEGOCIOS COMO EL TUYO</p>
+        <h2>Una plataforma flexible<br>para distintos giros</h2>
+        <p>Adapta el punto de venta y la gestión al ritmo de tu operación.</p>
+      </div>
+      <div class="landing-business-grid">
+        <article><span>01 / ALIMENTOS Y BEBIDAS</span><h3>Sirve cada pedido con fluidez</h3><p>Restaurantes, cafeterías, bares, panaderías, pizzerías y comida rápida.</p></article>
+        <article><span>02 / COMERCIO</span><h3>Controla productos y existencias</h3><p>Abarrotes, tiendas de conveniencia, moda, licores, joyería y kioscos.</p></article>
+        <article><span>03 / SERVICIOS</span><h3>Administra ventas y equipo</h3><p>Salones, transporte, lavado de autos, renta y hospedaje.</p></article>
+      </div>
+    </section>
+
+    <section class="landing-workflow-section">
+      <div class="landing-workflow-copy">
+        <p class="landing-section-eyebrow">DE LA VENTA AL SIGUIENTE PASO</p>
+        <h2>Una operación más clara, de principio a fin</h2>
+        <p>Registra una venta, mantén el inventario al día y revisa los resultados sin perder de vista a tu equipo ni a tus clientes.</p>
+        <a class="landing-inline-link" href="#landing-login">Entra a dinamicStation <span aria-hidden="true">→</span></a>
+      </div>
+      <div class="landing-workflow-steps" aria-label="Flujo de operación">
+        <article><span>1</span><div><b>Atiende y cobra</b><small>Agrega productos, descuentos y el método de pago.</small></div></article>
+        <article><span>2</span><div><b>Mantén el control</b><small>Registra movimientos de inventario, compras y turnos.</small></div></article>
+        <article><span>3</span><div><b>Consulta tus resultados</b><small>Revisa ventas e historial en tus reportes.</small></div></article>
+      </div>
+    </section>
+
+    <section id="landing-faq" class="landing-faq-section">
+      <div class="landing-section-heading">
+        <p class="landing-section-eyebrow">PREGUNTAS FRECUENTES</p>
+        <h2>Conoce dinamicStation</h2>
+      </div>
+      <div class="landing-faq-list">
+        <details><summary>¿Qué puedo hacer con dinamicStation?</summary><p>Gestionar ventas y recibos, inventario, reportes, empleados, clientes, lealtad y varias sucursales, de acuerdo con los permisos de tu cuenta.</p></details>
+        <details><summary>¿Puedo seguir vendiendo si se interrumpe internet?</summary><p>El punto de venta puede guardar ventas sin conexión y sincronizarlas cuando regrese la conexión. Algunas funciones de administración y la sincronización necesitan internet.</p></details>
+        <details><summary>¿Cómo se aceptan pagos con tarjeta?</summary><p>dinamicStation registra los métodos de pago configurados para tu operación. El procesamiento integrado de tarjetas depende de un proveedor y una configuración compatibles.</p></details>
+        <details><summary>¿Puedo administrar más de una sucursal?</summary><p>Sí. Puedes trabajar con varias sucursales desde una cuenta; cada persona verá las ubicaciones y funciones autorizadas para su perfil.</p></details>
+        <details><summary>¿Se puede conectar con Loyverse?</summary><p>La integración opcional permite importar una copia de lectura de los datos disponibles en la API de Loyverse. La sincronización se inicia desde el sistema y no envía cambios a Loyverse.</p></details>
+        <details><summary>¿Qué dispositivos y periféricos son compatibles?</summary><p>La aplicación funciona en navegadores compatibles. La conexión de impresoras y otros periféricos depende del dispositivo, el sistema operativo y el hardware instalado.</p></details>
+      </div>
+    </section>
+
+    <section class="landing-final-cta">
+      <p class="landing-section-eyebrow">LISTO PARA CONTINUAR</p>
+      <h2>Tu negocio, mejor conectado.</h2>
+      <p>Entra a dinamicStation y continúa con la operación de tu sucursal.</p>
+      <a href="#landing-login">Iniciar sesión <span aria-hidden="true">→</span></a>
+    </section>
+
     <footer class="landing-footer">
-      <span>© {{ currentYear }} Pandemana POS</span>
+      <span>© {{ currentYear }} dinamicStation</span>
+      <a href="#top" class="landing-back-to-top">Volver arriba ↑</a>
       <span><i class="landing-status-dot" :class="{ offline: !serviceOnline }"></i>{{ serviceOnline ? 'Servicio disponible' : 'Verificando servicio' }}</span>
     </footer>
   </main>
 
   <div v-else class="app-shell" :class="{ 'cashier-pos-mode': authUser?.posMode }">
     <aside id="main-sidebar" class="sidebar" :class="{ open: sidebarOpen }">
-      <button class="app-brand" type="button" @click="sidebarOpen = false" aria-label="Pandemana POS">
+      <button class="app-brand" type="button" @click="sidebarOpen = false" aria-label="dinamicStation">
         <span class="brand-symbol" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-        <span class="brand-copy"><b>PANDEMANA</b><small>Gestión de sucursal</small></span>
+        <span class="brand-copy"><b>dinamicStation</b><small>Gestión de sucursal</small></span>
       </button>
       <nav class="side-nav" aria-label="Navegación del punto de venta">
         <div v-if="workspaceAccess.posAccess" class="side-nav-group">
@@ -10060,7 +10185,7 @@ onBeforeUnmount(() => {
               <p>Fondo inicial: {{ money(currentShift.shift.opening_cash, currentShift.shift.currency) }}</p>
             </template>
             <hr>
-            <p>Documento generado por Pandemana POS</p>
+            <p>Documento generado por dinamicStation</p>
           </article>
           <div v-if="currentShift.movements.length" class="shift-movement-list">
             <h3>Historial de movimientos de efectivo</h3>
@@ -11191,7 +11316,7 @@ onBeforeUnmount(() => {
   <section v-if="authUser && receiptToPrint" class="print-receipt" aria-hidden="true">
     <header>
       <strong v-if="kitchenPrintMode">COMANDA DE COCINA</strong>
-      <strong v-else>{{ receiptSettingsState.header || "PANDEMANA POS" }}</strong>
+      <strong v-else>{{ receiptSettingsState.header || "dinamicStation" }}</strong>
       <span>{{ activeStore?.name || "Sucursal" }}</span>
       <span>{{ formatDate(receiptToPrint.createdAt) }}</span>
       <b>{{ receiptToPrint.receiptNumber }}</b>

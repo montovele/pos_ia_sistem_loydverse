@@ -439,6 +439,36 @@ Ejecutar únicamente Express:
 npm run start
 ```
 
+### Arranque con PM2 en Windows
+
+PM2 ejecuta un único proceso Express, que también sirve los archivos de `dist`. Desde la
+carpeta del proyecto, instala dependencias, compila el cliente e instala PM2:
+
+```powershell
+npm install
+npm run build
+npm install -g pm2
+```
+
+Configura las variables necesarias en `.env` y arranca el proceso:
+
+```powershell
+pm2 start ecosystem.config.cjs
+pm2 status
+pm2 logs lloydverse-pos
+pm2 save
+```
+
+El servidor escucha en `127.0.0.1:4174`; publica el acceso externo mediante un proxy o túnel
+HTTPS, no exponiendo directamente el puerto. `pm2 save` guarda la lista de procesos, pero PM2
+no instala por sí solo un servicio de inicio de Windows: configura el Programador de tareas
+para ejecutar `pm2 resurrect` al iniciar sesión con la misma cuenta Windows que ejecutó `pm2 save`.
+
+El servidor de este sistema usa SQLite. Como la configuración inicia en modo producción,
+agrega `POS_ALLOW_SQLITE_PRODUCTION=true` a `.env` únicamente después de validar los respaldos
+y la recuperación; de lo contrario, Express se detendrá al iniciar. No guardes secretos en el
+archivo de configuración de PM2.
+
 ## Uso del POS
 
 ### Punto de venta
