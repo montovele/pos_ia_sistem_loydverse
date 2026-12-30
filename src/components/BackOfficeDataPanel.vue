@@ -13,6 +13,7 @@ import type {
 } from "../backoffice-types";
 import type { BackOfficeReportRow } from "../backoffice-utils";
 import { findBackOfficePage } from "../backoffice-catalog";
+import { downloadBlob, downloadCsvRows, escapeCsvCell as sharedCsvCell, serializeCsvRows } from "../export-utils";
 import BackOfficeSearchSelect from "./BackOfficeSearchSelect.vue";
 import {
   isValidQuantity,
@@ -1736,15 +1737,11 @@ async function downloadCashDrawerCsv() {
       rows.push(...payload.rows);
     }
     if (!rows.length) return;
-    const csvValue = (value: string | number) => {
-      const text = typeof value === "string" && /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : String(value);
-      return `"${text.replaceAll('"', '""')}"`;
-    };
-    const csv = [
+    const csv = serializeCsvRows([
       ["Turno", "Sucursal", "Responsable", "Estado", "Apertura", "Cierre", "Motivo del descuadre", "Moneda",
         "Fondo inicial", "Cobros efectivo", "Reembolsos efectivo", "Entradas", "Salidas",
         "Efectivo teórico", "Efectivo contado", "Descuadre", "Ventas brutas",
-        "Descuentos", "Reembolsos netos", "Ventas netas"].map(csvValue).join(","),
+        "Descuentos", "Reembolsos netos", "Ventas netas"],
       ...rows.map((row) => [
         row.shiftId, row.storeName, row.employeeName, row.status, row.openedAt, row.closedAt || "", row.closeReason,
         row.currency, row.openingCash.toFixed(2), row.cashSales.toFixed(2), row.cashRefunds.toFixed(2),
@@ -1752,14 +1749,9 @@ async function downloadCashDrawerCsv() {
         row.countedCash === null ? "" : row.countedCash.toFixed(2),
         row.difference === null ? "" : row.difference.toFixed(2),
         row.grossSales.toFixed(2), row.discounts.toFixed(2), row.refunds.toFixed(2), row.netSales.toFixed(2)
-      ].map(csvValue).join(","))
-    ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `caja-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+      ])
+    ]);
+    downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), `caja-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -1888,12 +1880,7 @@ async function exportReceiptsCsv() {
       throw new Error(message);
     }
     const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `recibos-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, `recibos-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     reportSalesError.value = error instanceof Error ? error.message : "No se pudieron exportar los recibos.";
   }
@@ -2041,6 +2028,16 @@ const productionPrintMode = ref<"labels" | null>(null);
 
 function can(permission: string) {
   return props.isAdmin || props.userPermissions.includes(permission);
+}
+
+const activeDemoProducts = computed(() => products.value.filter((product) => product.isDemo === true));
+function confirmClearDemoProducts() {
+  if (!props.canManageDemoProducts || props.demoProductsActionLoading || activeDemoProducts.value.length === 0) return;
+  const confirmed = window.confirm(
+    `Se retirarán ${activeDemoProducts.value.length} productos de prueba del catálogo activo. ` +
+    "No se eliminarán productos reales y se conservarán las ventas y el historial de inventario asociados. ¿Continuar?"
+  );
+  if (confirmed) emit("clearDemoProducts");
 }
 
 function announceDraftChange(area: "recipe" | "production", message: string) {
@@ -2592,12 +2589,6 @@ function openInventoryCountDetail(sessionId: number) {
   emit("viewInventoryCount", sessionId);
 }
 
-function csvCell(value: string | number | null) {
-  let text = String(value ?? "");
-  if (typeof value === "string" && /^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
-  return `"${text.replace(/"/g, '""')}"`;
-}
-
 function exportInventoryCountCsv() {
   const detail = props.inventoryCount.detail;
   if (!detail || detail.id !== selectedInventoryCountId.value) return;
@@ -2627,13 +2618,7 @@ function exportInventoryCountCsv() {
         line.costDifference
       ])
     ];
-    const content = `\uFEFF${rows.map((row) => row.map(csvCell).join(",")).join("\r\n")}`;
-    const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `recuento-inventario-IC${detail.id}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadCsvRows(rows, `recuento-inventario-IC${detail.id}.csv`);
     inventoryCountExportError.value = "";
   } catch (error) {
     inventoryCountExportError.value = error instanceof Error
@@ -3744,14 +3729,10 @@ async function exportInventoryHistory(source: "movements" | "receipts") {
     });
     if (!response.ok) await readApiJson(response, "No se pudo exportar el historial de inventario");
     const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = source === "movements"
+    const filename = source === "movements"
       ? `historial-inventario-${inventoryHistoryDateFrom.value}-${inventoryHistoryDateTo.value}.csv`
       : `entradas-inventario-${inventoryHistoryDateFrom.value}-${inventoryHistoryDateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, filename);
   } catch (error) {
     const message = error instanceof Error ? error.message : "No se pudo exportar el historial de inventario.";
     if (source === "movements") inventoryHistoryError.value = message;
@@ -3880,7 +3861,6 @@ function resetHoursWorkedFilters() {
   refreshHoursWorked(1);
 }
 function exportHoursWorkedCsv() {
-  const csvCell = (value: string | number) => `"${String(value).replaceAll('"', '""')}"`;
   const rows = [
     ["Empleado", "Sucursal", "Marcajes", "Minutos trabajados", "Horas trabajadas"],
     ...hoursByEmployee.value.map((row) => [
@@ -3891,13 +3871,7 @@ function exportHoursWorkedCsv() {
       (row.minutes / 60).toFixed(2)
     ])
   ];
-  const csv = `\uFEFF${rows.map((row) => row.map(csvCell).join(",")).join("\r\n")}`;
-  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `horas-trabajadas-${hoursWorkedFrom.value}-${hoursWorkedUntil.value}.csv`;
-  anchor.click();
-  URL.revokeObjectURL(url);
+  downloadCsvRows(rows, `horas-trabajadas-${hoursWorkedFrom.value}-${hoursWorkedUntil.value}.csv`);
 }
 watch(pageId, (nextPage) => {
   if (nextPage === "hours-worked") refreshHoursWorked(1);
@@ -4310,18 +4284,12 @@ function toggleSummaryColumn(column: SalesSummaryColumn, checked: boolean) {
 }
 function exportSalesSummary() {
   const columns = salesSummaryColumnOptions.filter(({ key }) => summaryVisibleColumns.value.includes(key));
-  const csv = [
-    columns.map(({ label }) => `"${label.replaceAll('"', '""')}"`).join(","),
+  downloadCsvRows([
+    columns.map(({ label }) => label),
     ...currentGroupedSummaryRows.value.map((row) =>
-      columns.map(({ key }) => `"${formatSummaryColumn(row, key).replaceAll('"', '""')}"`).join(",")
+      columns.map(({ key }) => formatSummaryColumn(row, key))
     )
-  ].join("\r\n");
-  const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `resumen-ventas-${dateFrom.value}-${dateTo.value}.csv`;
-  anchor.click();
-  URL.revokeObjectURL(url);
+  ], `resumen-ventas-${dateFrom.value}-${dateTo.value}.csv`);
 }
 function setSummaryPreset(preset: "today" | "yesterday" | "7-days" | "30-days" | "this-month" | "last-month") {
   const today = new Date();
@@ -4741,27 +4709,17 @@ watch(inventoryValuationPageCount, (count) => {
 });
 function downloadInventoryValuationCsv() {
   if (!inventoryValuationRows.value.length) return;
-  const csvValue = (value: string | number | null) => {
-    const text = value === null ? "" : String(value);
-    const safeText = typeof value === "string" && /^[\t\r ]*[=+\-@]/.test(text) ? `'${text}` : text;
-    return `"${safeText.replaceAll('"', '""')}"`;
-  };
-  const csv = [
+  const rows = [
     ["SKU", "Artículo", "Categoría", "Existencias", "Unidad", "Costo unitario", "Moneda del costo",
       "Fecha del costo", "Valor del inventario", "Precio de venta", "Valor de venta",
-      "Beneficio potencial", "Margen (%)"].map(csvValue).join(","),
+      "Beneficio potencial", "Margen (%)"],
     ...inventoryValuationRows.value.map(({ item, inventoryValue, salesValue, potentialProfit, margin }) => [
       item.sku, item.name, item.category || "Sin categoría", item.quantity,
       measurementUnitLabel(item.unitCode), item.unitCost, item.currency, item.costDate,
       inventoryValue, item.salePrice, salesValue, potentialProfit, margin
-    ].map(csvValue).join(","))
-  ].join("\r\n");
-  const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `valoracion-inventario-${props.currentStoreId ?? "local"}.csv`;
-  anchor.click();
-  URL.revokeObjectURL(url);
+    ])
+  ];
+  downloadCsvRows(rows, `valoracion-inventario-${props.currentStoreId ?? "local"}.csv`);
 }
 const isReportPage = computed(() => [
   "sales-by-item", "sales-by-category", "sales-by-employee", "sales-by-payment-type",
@@ -5062,7 +5020,7 @@ async function downloadSalesByItemCsv() {
       }
       allRows.push(...report.rows);
     }
-    const csvValue = (value: string | number) => `"${String(value).replaceAll('"', '""')}"`;
+    const csvValue = sharedCsvCell;
     const csv = [
       ["Artículo", "REF/SKU", "Categoría", "Artículos vendidos", "Ventas brutas", "Artículos reembolsados",
         "Reembolsos", "Descuentos", "Ventas netas", "Costo de los bienes", "Beneficio bruto", "Margen (%)", "Impuestos", "Moneda"]
@@ -5084,12 +5042,8 @@ async function downloadSalesByItemCsv() {
         row.currency
       ].map(csvValue).join(","))
     ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `ventas-por-articulo-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+      `ventas-por-articulo-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -5133,7 +5087,7 @@ async function downloadSalesByCategoryCsv() {
       }
       allRows.push(...payload.rows);
     }
-    const csvValue = (value: string | number) => `"${String(value).replaceAll('"', '""')}"`;
+    const csvValue = sharedCsvCell;
     const csv = [
       ["Categoría", "Moneda", "Artículos vendidos", "Artículos reembolsados", "Ventas brutas", "Reembolsos",
         "Descuentos", "Ventas netas", "Costo de los bienes", "Beneficio bruto", "Margen (%)", "Impuestos"]
@@ -5153,12 +5107,8 @@ async function downloadSalesByCategoryCsv() {
         row.tax.toFixed(2)
       ].map(csvValue).join(","))
     ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `ventas-por-categoria-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+      `ventas-por-categoria-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -5203,7 +5153,7 @@ async function downloadSalesByEmployeeCsv() {
       }
       allRows.push(...payload.rows);
     }
-    const csvValue = (value: string | number) => `"${String(value).replaceAll('"', '""')}"`;
+    const csvValue = sharedCsvCell;
     const csv = [
       ["Empleado", "Ventas brutas", "Reembolsos", "Descuentos", "Ventas netas", "Recibos",
         "Venta promedio", "Propinas", "Clientes registrados", "Moneda"].map(csvValue).join(","),
@@ -5220,12 +5170,8 @@ async function downloadSalesByEmployeeCsv() {
         row.currency
       ].map(csvValue).join(","))
     ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `ventas-por-empleado-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+      `ventas-por-empleado-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -5258,7 +5204,7 @@ async function downloadSalesByPaymentTypeCsv() {
     if (!isSalesByPaymentTypePayload(payload)) {
       throw new Error("El servidor devolvió datos de exportación con formato no válido.");
     }
-    const csvValue = (value: string | number) => `"${String(value).replaceAll('"', '""')}"`;
+    const csvValue = sharedCsvCell;
     const csv = [
       ["Tipo de pago", "Transacciones de pago", "Importe de pagos", "Transacciones de reembolso",
         "Importe de reembolsos", "Importe neto", "Moneda"].map(csvValue).join(","),
@@ -5281,12 +5227,8 @@ async function downloadSalesByPaymentTypeCsv() {
         total.currency
       ].map(csvValue).join(","))
     ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `ventas-por-tipo-de-pago-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+      `ventas-por-tipo-de-pago-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -5326,10 +5268,7 @@ function goToItemListPage() {
 }
 function downloadItemListCsv() {
   if (!itemListProducts.value.length) return;
-  const csvValue = (value: string | number) => {
-    const text = typeof value === "string" && /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : String(value);
-    return `"${text.replaceAll('"', '""')}"`;
-  };
+  const csvValue = sharedCsvCell;
   const csv = [
     ["Artículo", "SKU", "Categoría", "Precio", "Moneda de venta", "Último costo", "Moneda del costo",
       "Margen", "Existencia", "Controla existencia", "Sucursal"].map(csvValue).join(","),
@@ -5351,32 +5290,23 @@ function downloadItemListCsv() {
       ].map(csvValue).join(",");
     })
   ].join("\r\n");
-  const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `articulos-${props.currentStoreId ?? "local"}.csv`;
-  anchor.click();
-  URL.revokeObjectURL(url);
+  downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+    `articulos-${props.currentStoreId ?? "local"}.csv`);
 }
 function downloadReport() {
   const rows = filteredReportRows.value;
   if (!rows.length) return;
-  const csv = [
-    ["Concepto", "Moneda", "Cantidad", "Tickets", "Importe"].join(","),
+  const csv = serializeCsvRows([
+    ["Concepto", "Moneda", "Cantidad", "Tickets", "Importe"],
     ...rows.map((row) => [
       row.label,
       row.currency,
       row.quantity,
       row.transactions,
       row.amount.toFixed(2)
-    ].map((value) => `"${String(value).replaceAll('"', '""')}"`).join(","))
-  ].join("\r\n");
-  const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `reporte-${props.pageId}.csv`;
-  anchor.click();
-  URL.revokeObjectURL(url);
+    ])
+  ]);
+  downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), `reporte-${props.pageId}.csv`);
 }
 async function downloadSalesByModifierCsv() {
   modifierSalesExportAbortController?.abort();
@@ -5405,10 +5335,7 @@ async function downloadSalesByModifierCsv() {
       rows.push(...payload.rows);
     }
     if (!rows.length) return;
-    const csvValue = (value: string | number) => {
-      const text = typeof value === "string" && /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : String(value);
-      return `"${text.replaceAll('"', '""')}"`;
-    };
+    const csvValue = sharedCsvCell;
     const csv = [
       ["Modificador", "Moneda", "Cantidad vendida", "Cantidad reembolsada", "Ventas brutas", "Reembolsos", "Ventas netas"].map(csvValue).join(","),
       ...rows.map((row) => [
@@ -5421,12 +5348,8 @@ async function downloadSalesByModifierCsv() {
         row.netSales.toFixed(2)
       ].map(csvValue).join(","))
     ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `ventas-por-modificador-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+      `ventas-por-modificador-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -5465,10 +5388,7 @@ async function downloadSalesByDiscountCsv() {
       rows.push(...payload.rows);
     }
     if (!rows.length) return;
-    const csvValue = (value: string | number) => {
-      const text = typeof value === "string" && /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : String(value);
-      return `"${text.replaceAll('"', '""')}"`;
-    };
+    const csvValue = sharedCsvCell;
     const csv = [
       ["Nombre", "Descuentos aplicados", "Importe del descuento", "Moneda"].map(csvValue).join(","),
       ...totals.map((row) => [
@@ -5478,12 +5398,8 @@ async function downloadSalesByDiscountCsv() {
         row.discount, row.applications, row.amount.toFixed(2), row.currency
       ].map(csvValue).join(","))
     ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `descuentos-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+      `descuentos-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -5520,10 +5436,7 @@ async function downloadSalesByTaxCsv() {
       rows.push(...payload.rows);
     }
     if (!rows.length) return;
-    const csvValue = (value: string | number) => {
-      const text = typeof value === "string" && /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : String(value);
-      return `"${text.replaceAll('"', '""')}"`;
-    };
+    const csvValue = sharedCsvCell;
     const csv = [
       ["Nombre de impuesto", "Tasa (%)", "Ventas gravables", "Cuota", "Moneda"].map(csvValue).join(","),
       ...rows.map((row) => [
@@ -5534,12 +5447,8 @@ async function downloadSalesByTaxCsv() {
         row.currency
       ].map(csvValue).join(","))
     ].join("\r\n");
-    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `impuestos-${dateFrom.value}-${dateTo.value}.csv`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8" }),
+      `impuestos-${dateFrom.value}-${dateTo.value}.csv`);
   } catch (error) {
     if (controller.signal.aborted) return;
     reportSalesError.value = error instanceof Error
@@ -8602,6 +8511,27 @@ async function downloadSalesByTaxCsv() {
 
     <McpApprovalsPanel v-else-if="pageId === 'mcp-approvals'" :is-admin="isAdmin" />
     <McpMetricsPanel v-else-if="pageId === 'mcp-metrics' && isAdmin" />
+
+    <section v-else-if="pageId === 'demo-products' && canManageDemoProducts" class="back-office-data-card">
+      <div class="back-office-data-card-heading">
+        <div><h3>Productos de prueba</h3><span>{{ activeDemoProducts.length }} activos</span></div>
+        <button
+          type="button"
+          class="back-office-action-secondary"
+          :disabled="props.demoProductsActionLoading || activeDemoProducts.length === 0"
+          @click="confirmClearDemoProducts"
+        >
+          {{ props.demoProductsActionLoading ? "Retirando…" : "Limpiar productos de prueba" }}
+        </button>
+      </div>
+      <p class="back-office-data-note">
+        Los productos demo se muestran en el TPV para probar la cuenta. Al limpiarlos se retiran del catálogo activo; las ventas y los movimientos previos se conservan.
+      </p>
+      <p v-if="props.demoProductsActionError" class="back-office-data-error" role="alert">{{ props.demoProductsActionError }}</p>
+      <p v-if="activeDemoProducts.length === 0" class="back-office-data-empty">
+        No hay productos de prueba activos. Puedes comenzar a cargar el catálogo real.
+      </p>
+    </section>
 
     <section v-else class="back-office-data-card">
       <h3>{{ pageId }}</h3>
@@ -11891,6 +11821,488 @@ button.back-office-receipt-row:hover {
 
   :global(body.cash-drawer-report-printing .back-office-receipt-detail button) {
     display: none !important;
+  }
+}
+
+.back-office-data {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+  margin-top: 16px;
+  color: var(--ink);
+}
+
+.back-office-data-section {
+  min-width: 0;
+  gap: 16px;
+}
+
+.back-office-filter-guide {
+  gap: 14px;
+  margin: 0;
+  padding: clamp(14px, 2vw, 20px);
+  border-color: #cfe4dc;
+  border-radius: 12px;
+  background: linear-gradient(120deg, #f0f8f2, #fff 76%);
+}
+
+.back-office-filter-guide ol {
+  gap: 10px;
+}
+
+.back-office-filter-guide li {
+  min-height: 58px;
+  align-items: center;
+  padding: 10px 12px;
+  border-color: #e2ebe2;
+  background: rgb(255 255 255 / 84%);
+}
+
+.back-office-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  align-items: end;
+  gap: 12px;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 2px 8px rgb(20 38 55 / 3%);
+}
+
+.back-office-filters > label {
+  min-width: 0;
+}
+
+.back-office-filters input,
+.back-office-filters select {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  border-radius: 8px;
+}
+
+.back-office-filters > .back-office-search {
+  grid-column: span 2;
+}
+
+.back-office-filters > .back-office-summary-presets,
+.back-office-filters > .back-office-report-stores {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.back-office-summary-presets {
+  gap: 8px;
+}
+
+.back-office-summary-presets button,
+.back-office-sales-period-navigation button,
+.back-office-summary-pagination button,
+.back-office-export,
+.back-office-data :deep(.back-office-action-primary),
+.back-office-data :deep(.back-office-action-secondary),
+.back-office-data :deep(.back-office-row-action) {
+  min-height: 38px;
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+.back-office-summary-presets button:hover:not(:disabled),
+.back-office-sales-period-navigation button:hover:not(:disabled),
+.back-office-summary-pagination button:hover:not(:disabled),
+.back-office-export:hover:not(:disabled) {
+  border-color: #aac7a3;
+  background: #f3f8f1;
+  color: var(--green-dark);
+}
+
+.back-office-report-stores {
+  gap: 8px 14px;
+  padding: 10px 12px;
+  background: #fbfcfb;
+}
+
+.back-office-report-stores label {
+  min-height: 32px;
+  padding: 4px 7px;
+  border-radius: 6px;
+}
+
+.back-office-report-stores label:hover {
+  background: #f0f6ee;
+}
+
+.back-office-data-card {
+  min-width: 0;
+  padding: clamp(14px, 2vw, 20px);
+  border-color: #e2e8e2;
+  border-radius: 12px;
+  box-shadow: 0 4px 16px rgb(20 38 55 / 4%);
+}
+
+.back-office-data-card-heading {
+  align-items: center;
+  gap: 12px 16px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
+}
+
+.back-office-data-card-heading > div:first-child {
+  min-width: 0;
+}
+
+.back-office-data-card-heading h3 {
+  color: #27382d;
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+.back-office-data-card-heading span {
+  display: block;
+  margin-top: 4px;
+  line-height: 1.45;
+}
+
+.back-office-page-overview {
+  margin: 0;
+  border-color: #dce8dd;
+  background: linear-gradient(130deg, #f6faf4, #fff 70%);
+}
+
+.back-office-page-overview .back-office-data-card-heading h3 {
+  color: #36563b;
+}
+
+.back-office-page-overview-facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 10px;
+}
+
+.back-office-page-overview-facts article,
+.back-office-data-metrics article,
+.back-office-period-metrics article {
+  border-color: #e5ebe4;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.back-office-data-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 12px;
+}
+
+.back-office-data-metrics article {
+  min-height: 108px;
+  padding: 14px;
+  border: 1px solid #e3ebe1;
+  border-radius: 10px;
+  background: linear-gradient(145deg, #fff, #f9fbf8);
+}
+
+.back-office-data-metrics article > span {
+  line-height: 1.4;
+}
+
+.back-office-data-metrics strong,
+.back-office-period-metrics article > strong {
+  overflow-wrap: anywhere;
+  color: #2f4934;
+  font-variant-numeric: tabular-nums;
+}
+
+.back-office-period-card {
+  padding: clamp(13px, 1.8vw, 18px);
+  border-color: #e2e8e2;
+  border-radius: 11px;
+  background: linear-gradient(140deg, #fff, #fbfcfb);
+}
+
+.back-office-period-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 10px;
+}
+
+.back-office-data-row,
+.back-office-record {
+  min-width: 0;
+  border-color: #edf0ed;
+  line-height: 1.45;
+}
+
+.back-office-data-row > *,
+.back-office-record > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.back-office-data-row:hover,
+.back-office-record:hover {
+  background: #fbfcfa;
+}
+
+.back-office-report-table-wrap,
+.back-office-transfer-table-wrap,
+.back-office-transfer-detail-table-wrap,
+.back-office-employee-table-wrap,
+.back-office-valuation-table-wrap {
+  max-width: 100%;
+  border-color: #e1e8e1;
+  border-radius: 9px;
+  overscroll-behavior-inline: contain;
+  scrollbar-color: #c4d2bf transparent;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
+
+.back-office-report-table {
+  min-width: 680px;
+  font-variant-numeric: tabular-nums;
+}
+
+.back-office-report-table th {
+  padding-top: 12px;
+  padding-bottom: 12px;
+  background: #f2f6f1;
+  color: #465749;
+  font-size: 11px;
+}
+
+.back-office-report-table td {
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+
+.back-office-data-note {
+  padding: 10px 12px;
+  border-left: 3px solid #a6c59c;
+  border-radius: 0 8px 8px 0;
+  background: #f6f9f4;
+  line-height: 1.55;
+}
+
+.back-office-data-error {
+  padding: 11px 13px;
+  border: 1px solid #f0d4d0;
+  border-radius: 9px;
+  background: #fff7f5;
+  line-height: 1.5;
+}
+
+.back-office-data-empty {
+  padding: 24px 16px;
+  border: 1px dashed #dbe3da;
+  border-radius: 9px;
+  background: #fafcfa;
+  color: #69756c;
+  text-align: center;
+}
+
+.back-office-config-form,
+.back-office-transfer-filters,
+.back-office-printer-guidance,
+.back-office-count-history,
+.back-office-employee-filters,
+.back-office-item-list-filters,
+.back-office-valuation-filters {
+  border-radius: 10px;
+}
+
+.back-office-config-form {
+  padding: 16px;
+  border-color: #e2e8e2;
+  background: #f8faf8;
+}
+
+.back-office-tax-rate-form {
+  gap: 12px;
+}
+
+.back-office-tax-rate-form label {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.back-office-tax-rate-form input,
+.back-office-tax-rate-form select {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  border-radius: 8px;
+}
+
+.back-office-data :deep(.mcp-create-form),
+.back-office-data :deep(.mcp-issued-credential),
+.back-office-data :deep(.mcp-client),
+.back-office-data :deep(.mcp-proposal),
+.back-office-data :deep(.mcp-metrics-section),
+.back-office-data :deep(.mcp-metrics-summary article) {
+  min-width: 0;
+}
+
+@media (min-width: 1200px) {
+  .back-office-data-section {
+    gap: 18px;
+  }
+}
+
+@media (max-width: 760px) {
+  .back-office-data {
+    gap: 12px;
+    margin-top: 12px;
+  }
+
+  .back-office-filter-guide {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .back-office-filter-guide ol {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .back-office-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .back-office-filters > .back-office-search,
+  .back-office-filters > .back-office-summary-presets,
+  .back-office-filters > .back-office-report-stores {
+    grid-column: 1 / -1;
+  }
+
+  .back-office-summary-presets {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    overscroll-behavior-inline: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .back-office-summary-presets button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .back-office-data-card {
+    padding: 14px;
+    border-radius: 11px;
+  }
+
+  .back-office-data-card-heading {
+    align-items: flex-start;
+  }
+
+  .back-office-summary-chart-controls,
+  .back-office-summary-table-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .back-office-summary-chart-controls label {
+    flex: 1 1 130px;
+    min-width: 0;
+  }
+
+  .back-office-summary-chart-controls select {
+    width: 100%;
+    min-width: 0;
+    min-height: 40px;
+  }
+
+  .back-office-data-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .back-office-data-metrics article {
+    min-height: 90px;
+    padding: 11px;
+  }
+
+  .back-office-data-metrics strong {
+    font-size: 15px;
+  }
+
+  .back-office-page-overview-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .back-office-period-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .back-office-report-table {
+    min-width: 640px;
+  }
+
+  .back-office-data-row,
+  .back-office-record {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .back-office-filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .back-office-filters > .back-office-search,
+  .back-office-filters > .back-office-summary-presets,
+  .back-office-filters > .back-office-report-stores {
+    grid-column: 1;
+  }
+
+  .back-office-data-card {
+    padding: 12px;
+  }
+
+  .back-office-data-card-heading {
+    gap: 10px;
+  }
+
+  .back-office-data-card-heading > button,
+  .back-office-data-card-heading > .back-office-actions,
+  .back-office-summary-table-actions > button {
+    width: 100%;
+  }
+
+  .back-office-summary-table-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .back-office-summary-columns {
+    width: 100%;
+  }
+
+  .back-office-summary-columns summary {
+    text-align: center;
+  }
+
+  .back-office-data-metrics,
+  .back-office-page-overview-facts,
+  .back-office-period-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .back-office-page-overview-facts article {
+    padding: 9px;
+  }
+
+  .back-office-page-overview-facts strong {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 360px) {
+  .back-office-data-metrics,
+  .back-office-page-overview-facts,
+  .back-office-period-metrics {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>

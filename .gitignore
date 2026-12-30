@@ -1,5 +1,7 @@
 node_modules/
 dist/
+
+CREDENCIALES_SUPERADMIN.md
 bddata/
 server/data.json
 server/pos.sqlite
@@ -10,6 +12,8 @@ server/backups/
 .env
 .env.*
 !.env.example
+/MailEngine/.env
+/MailEngine/.env.*
 *.log
 print_pos/app/release/
 print_pos/.idea/

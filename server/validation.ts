@@ -7,6 +7,7 @@ export type EmployeeRole = "admin" | "manager" | "cashier";
 export type EmployeeInput = {
   name: string;
   username: string;
+  email?: string;
   role: EmployeeRole;
   accessRoleId?: string | null;
   password?: string;
@@ -231,6 +232,7 @@ export function validateEmployeeInput(value: unknown, creating: boolean): Valida
   const input = value as Record<string, unknown>;
   const name = typeof input.name === "string" ? input.name.trim() : "";
   const username = typeof input.username === "string" ? input.username.trim() : "";
+  const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
   const role = input.role;
   const accessRoleId = input.accessRoleId;
   const password = typeof input.password === "string" ? input.password : "";
@@ -243,6 +245,12 @@ export function validateEmployeeInput(value: unknown, creating: boolean): Valida
   if (!/^[A-Za-z0-9._-]{3,32}$/.test(username)) {
     return { ok: false, error: "El nombre de usuario debe tener de 3 a 32 caracteres: letras, números, puntos, guiones o guiones bajos." };
   }
+  if (input.email !== undefined && typeof input.email !== "string") {
+    return { ok: false, error: "El correo electrónico no es válido." };
+  }
+  if (email.length > 254 || (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+    return { ok: false, error: "Ingresa un correo electrónico válido de hasta 254 caracteres." };
+  }
   if (role !== "admin" && role !== "manager" && role !== "cashier") {
     return { ok: false, error: "El rol debe ser administrador, gerente o cajero." };
   }
@@ -250,11 +258,11 @@ export function validateEmployeeInput(value: unknown, creating: boolean): Valida
     (typeof accessRoleId !== "string" || accessRoleId.length < 1 || accessRoleId.length > 80)) {
     return { ok: false, error: "El perfil de acceso no es válido." };
   }
-  if (creating && password.length < 12) {
-    return { ok: false, error: "La contraseña debe tener al menos 12 caracteres." };
+  if (creating && password.length < 4) {
+    return { ok: false, error: "La contraseña debe tener al menos 4 caracteres." };
   }
-  if (password && password.length < 12) {
-    return { ok: false, error: "La contraseña debe tener al menos 12 caracteres." };
+  if (password && password.length < 4) {
+    return { ok: false, error: "La contraseña debe tener al menos 4 caracteres." };
   }
   if (password.length > 128) {
     return { ok: false, error: "La contraseña no debe superar los 128 caracteres." };
@@ -298,6 +306,7 @@ export function validateEmployeeInput(value: unknown, creating: boolean): Valida
     value: {
       name,
       username,
+      ...(input.email !== undefined ? { email } : {}),
       role,
       ...(accessRoleId === null ? { accessRoleId: null } : typeof accessRoleId === "string" ? { accessRoleId } : {}),
       ...(password ? { password } : {}),

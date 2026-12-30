@@ -4,6 +4,7 @@ export interface Product {
   sku?: string;
   price: number;
   variablePrice?: boolean;
+  isDemo?: boolean;
   category: string | null;
   color1: string;
   color2: string;

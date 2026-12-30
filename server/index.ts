@@ -35,6 +35,12 @@ import { isDailyBackupDue, isSnapshotExpired, localDateBounds, localDateKey } fr
 import { listAvailablePrintClientReleases } from "./print-client-releases";
 import { parseApplicationErrorPayload } from "./app-error-logs";
 import { registerMcpRoutes } from "./mcp-service";
+import { registerPasswordRecoveryRoutes } from "./password-recovery";
+import { registerEmailAuthRoutes } from "./email-auth";
+import { registerPinLoginRoute } from "./pin-auth";
+import { archiveDemoProducts, demoCatalogItems, ensureDemoCatalogForAccount } from "./demo-catalog";
+import { issueTerminalRevocationChallenge, revokeTenantTerminalSession } from "./terminal-session-utils";
+import SupportEmailService, { hasSmtpConfiguration } from "../MailEngine/services/SupportEmailService.js";
 import { forecastSeries } from "./forecast-utils";
 import { convertCatalogPrices, currencyConversionMultiplier } from "./currency-utils";
 import {
@@ -100,6 +106,7 @@ import {
   defaultActionPermissions,
   filterPermissionsByWorkspace,
   isActionPermission,
+  organizationAdminPermissions,
   resolveCustomAccessRolePermissions,
   validateCustomAccessRoleInput,
   validateRolePermissions,
@@ -140,6 +147,16 @@ import {
   validateRefundPaymentAllocations,
   type RefundPaymentAllocation
 } from "../src/sales-refund-utils";
+import {
+  getSaasTenantMembership,
+  getSaasTenantStores,
+  initializeTenantDataSchema,
+  initializeSaasTenantSchema,
+  projectSaasSubscription,
+  registerSaasSubscriptionRoutes,
+  tenantDataScope
+} from "./saas-subscriptions";
+import { serializeCsvRows } from "./csv-utils";
 
 const app = express();
 const port = Number(process.env.PORT || 4174);
@@ -155,6 +172,7 @@ const allowedCorsOrigins = new Set([
 const db = new DatabaseSync(resolve(process.cwd(), "server", "pos.sqlite"));
 type PendingCurrencyQuote = {
   userId: number;
+  accountId?: number;
   from: CurrencyCode;
   to: CurrencyCode;
   multiplier: number;
@@ -184,6 +202,19 @@ if (nodeEnvironment === "production" && process.env.POS_ALLOW_SQLITE_PRODUCTION 
   throw new Error("SQLite no está aprobado para producción. Configure PostgreSQL como persistencia principal o defina POS_ALLOW_SQLITE_PRODUCTION=true únicamente después de validar respaldos y recuperación.");
 }
 
+function requireTenantAdmin(req: AuthRequest, res: Response, next: NextFunction) {
+  if (
+    req.user?.isSuperadmin === true ||
+    req.user?.isSuperadmin === 1 ||
+    (req.user?.role === "admin" && (!req.user.tenantAccountId || req.user.tenantRole === "admin")) ||
+    (req.user?.tenantRole === "admin" && req.user.active === 1)
+  ) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: "Se requieren permisos de administrador de la organización." });
+}
+
 app.disable("x-powered-by");
 app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -201,6 +232,8 @@ app.use(cors({
     callback(new Error("Origen CORS no permitido."));
   }
 }));
+registerSaasSubscriptionRoutes(app, db, requireUser, requireAdmin, requireSuperadmin, audit);
+
 app.use(express.json({ limit: "32kb" }));
 
 db.exec(`
@@ -210,11 +243,14 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     username TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL DEFAULT '',
+    email_verified_at TEXT,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin','manager','cashier')),
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE);
   CREATE TABLE IF NOT EXISTS role_action_permissions (
     role TEXT NOT NULL CHECK(role IN ('manager','cashier')),
     permission TEXT NOT NULL,
@@ -259,6 +295,22 @@ db.exec(`
     user_agent TEXT NOT NULL DEFAULT '',
     created_at TEXT,
     last_seen_at TEXT,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS password_recovery_codes (
+    user_id INTEGER PRIMARY KEY,
+    code_hash TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+  CREATE TABLE IF NOT EXISTS email_verification_codes (
+    user_id INTEGER PRIMARY KEY,
+    code_hash TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
   );
   CREATE TABLE IF NOT EXISTS stores (
@@ -325,6 +377,7 @@ db.exec(`
     package_unit_code TEXT NOT NULL DEFAULT '',
     package_factor REAL NOT NULL DEFAULT 0 CHECK(package_factor >= 0),
     active INTEGER NOT NULL DEFAULT 1,
+    is_demo INTEGER NOT NULL DEFAULT 0 CHECK(is_demo IN (0,1)),
     created_at TEXT NOT NULL,
     FOREIGN KEY(category_id) REFERENCES categories(id)
   );
@@ -1117,6 +1170,9 @@ if (!productColumns.some((column) => column.name === "package_unit_code")) {
 if (!productColumns.some((column) => column.name === "package_factor")) {
   db.exec("ALTER TABLE products ADD COLUMN package_factor REAL NOT NULL DEFAULT 0 CHECK(package_factor >= 0)");
 }
+if (!productColumns.some((column) => column.name === "is_demo")) {
+  db.exec("ALTER TABLE products ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0 CHECK(is_demo IN (0,1))");
+}
 const inventoryCountLineColumns = db.prepare("PRAGMA table_info(inventory_count_lines)").all() as Array<{ name: string }>;
 if (!inventoryCountLineColumns.some((column) => column.name === "sku")) {
   db.exec("ALTER TABLE inventory_count_lines ADD COLUMN sku TEXT NOT NULL DEFAULT ''");
@@ -1413,6 +1469,10 @@ type AuthUser = {
   role: "admin" | "manager" | "cashier";
   accessRoleId: string | null;
   active?: number;
+  isSuperadmin?: boolean | number;
+  tenantAccountId?: number;
+  tenantAccountName?: string;
+  tenantRole?: "admin" | "member";
   storeId: number;
   stores: StoreOption[];
   posMode?: boolean;
@@ -1439,6 +1499,17 @@ function verifyPassword(password: string, encoded: string) {
 }
 
 const seedNow = new Date().toISOString();
+const superadminUserColumns = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+if (!superadminUserColumns.some((column) => column.name === "email")) {
+  db.exec("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''");
+}
+if (!superadminUserColumns.some((column) => column.name === "email_verified_at")) {
+  db.exec("ALTER TABLE users ADD COLUMN email_verified_at TEXT");
+}
+if (!superadminUserColumns.some((column) => column.name === "is_superadmin")) {
+  db.exec("ALTER TABLE users ADD COLUMN is_superadmin INTEGER NOT NULL DEFAULT 0 CHECK(is_superadmin IN (0,1))");
+}
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_superadmin ON users(is_superadmin) WHERE is_superadmin=1");
 const storeCount = (db.prepare("SELECT COUNT(*) AS count FROM stores").get() as { count: number }).count;
 if (storeCount === 0) db.prepare("INSERT INTO stores(name,address) VALUES(?,?)").run("Default store", "");
 
@@ -1473,6 +1544,52 @@ if (bootstrapCashierPassword) {
     db.prepare("DELETE FROM sessions WHERE user_id=?").run(cashier.id);
   }
 }
+const superadminUsername = (process.env.POS_SUPERADMIN_USERNAME || "superadmin").trim();
+const bootstrapSuperadminPassword = process.env.POS_SUPERADMIN_PASSWORD;
+if (bootstrapSuperadminPassword) {
+  if (bootstrapSuperadminPassword.length < 12) throw new Error("POS_SUPERADMIN_PASSWORD debe tener al menos 12 caracteres.");
+  if (!/^[A-Za-z0-9_.-]{3,80}$/.test(superadminUsername)) {
+    throw new Error("POS_SUPERADMIN_USERNAME contiene caracteres invalidos.");
+  }
+  let superadmin = db.prepare("SELECT id FROM users WHERE is_superadmin=1").get() as { id:number } | undefined;
+  if (!superadmin) {
+    const existing = db.prepare("SELECT id FROM users WHERE username=?").get(superadminUsername) as { id:number } | undefined;
+    if (existing) {
+      db.prepare("UPDATE users SET role='admin',is_superadmin=1,password_hash=? WHERE id=?")
+        .run(hashPassword(bootstrapSuperadminPassword), existing.id);
+      superadmin = existing;
+    } else {
+      const result = db.prepare(`
+        INSERT INTO users(name,username,password_hash,role,is_superadmin,active,created_at)
+        VALUES(?,?,?,?,1,1,?)
+      `).run("Superadministrador", superadminUsername, hashPassword(bootstrapSuperadminPassword), "admin", seedNow);
+      superadmin = { id: Number(result.lastInsertRowid) };
+    }
+  } else {
+    db.prepare("UPDATE users SET username=?,role='admin',is_superadmin=1,password_hash=?,active=1 WHERE id=?")
+      .run(superadminUsername, hashPassword(bootstrapSuperadminPassword), superadmin.id);
+  }
+  db.prepare("DELETE FROM sessions WHERE user_id=?").run(superadmin.id);
+}
+const configuredSuperadminEmail = (process.env.POS_SUPERADMIN_EMAIL || "").trim().toLowerCase();
+if (configuredSuperadminEmail && (
+  configuredSuperadminEmail.length > 254 ||
+  !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(configuredSuperadminEmail)
+)) {
+  throw new Error("POS_SUPERADMIN_EMAIL debe ser un correo válido de hasta 254 caracteres.");
+}
+if (configuredSuperadminEmail) {
+  const superadmin = db.prepare("SELECT id FROM users WHERE is_superadmin=1").get() as { id: number } | undefined;
+  if (superadmin) {
+    db.prepare("UPDATE users SET email=?,email_verified_at=? WHERE id=?")
+      .run(configuredSuperadminEmail, new Date().toISOString(), superadmin.id);
+    db.prepare("DELETE FROM password_recovery_codes WHERE user_id=?").run(superadmin.id);
+    db.prepare("DELETE FROM email_verification_codes WHERE user_id=?").run(superadmin.id);
+  }
+}
+
+initializeSaasTenantSchema(db);
+initializeTenantDataSchema(db);
 
 const categoryCount = (db.prepare("SELECT COUNT(*) AS count FROM categories").get() as { count: number }).count;
 if (categoryCount === 0) {
@@ -1482,28 +1599,13 @@ if (categoryCount === 0) {
 
 const productCount = (db.prepare("SELECT COUNT(*) AS count FROM products").get() as { count: number }).count;
 if (productCount === 0) {
-  const seed = [
-    ["Espresso", 2.5, "Coffee", "#d8c2ad", "#9d7356", 42],
-    ["Americano", 3.25, "Coffee", "#ded0bf", "#9a7a60", 38],
-    ["Cappuccino", 4, "Coffee", "#eee3d4", "#b89a7c", 30],
-    ["Latte", 4.5, "Coffee", "#eddfc9", "#b7a079", 27],
-    ["Iced Coffee", 4.25, "Cold Drinks", "#cbdce2", "#7e9da7", 24],
-    ["Iced Tea", 3.5, "Cold Drinks", "#e9d9b4", "#c69b54", 35],
-    ["Orange Juice", 4, "Cold Drinks", "#f5c47e", "#dc8a3a", 20],
-    ["Sparkling Water", 2.75, "Cold Drinks", "#d4edf0", "#91bdc4", 50],
-    ["Croissant", 3.75, "Food", "#edc88d", "#b67d3e", 18],
-    ["Avocado Toast", 7.5, "Food", "#bcd1a3", "#708c50", 16],
-    ["Chicken Sandwich", 8.25, "Food", "#dfc4a3", "#a77d55", 14],
-    ["Bagel", 3.25, "Food", "#dab58d", "#a66e3c", 22],
-    ["Cheesecake", 5.5, "Desserts", "#e9dcc0", "#bd9c70", 12],
-    ["Chocolate Cake", 5.75, "Desserts", "#bda799", "#73584c", 10],
-    ["Muffin", 3.5, "Desserts", "#d4b58c", "#9d7045", 19],
-    ["Cookie", 2.25, "Desserts", "#d9b98a", "#986338", 40]
-  ] as const;
-  const insert = db.prepare("INSERT INTO products(name,price,category_id,color1,color2,stock,created_at) VALUES(?,?,?,?,?,?,?)");
-  for (const [name, price, category, color1, color2, stock] of seed) {
-    const row = db.prepare("SELECT id FROM categories WHERE name=?").get(category) as { id: number };
-    insert.run(name, price, row.id, color1, color2, stock, seedNow);
+  const insert = db.prepare(`
+    INSERT INTO products(name,sku,price,category_id,color1,color2,stock,created_at,is_demo)
+    VALUES(?,?,?,?,?,?,?,?,1)
+  `);
+  for (const item of demoCatalogItems) {
+    const row = db.prepare("SELECT id FROM categories WHERE name=?").get(item.category) as { id: number };
+    insert.run(item.name, item.sku, item.price, row.id, item.color1, item.color2, item.stock, seedNow);
   }
 }
 
@@ -1575,6 +1677,25 @@ if ((db.prepare("SELECT COUNT(*) AS count FROM customers").get() as { count: num
 }
 
 const sessions = new Map<string, { userId: number; storeId:number; expiresAt: number; posMode: boolean }>();
+registerPasswordRecoveryRoutes(app, {
+  db,
+  sessions,
+  hashPassword,
+  verifyPassword,
+  sendVerificationCode: (to, code) => new SupportEmailService().sendPasswordRecoveryCode(to, code),
+  emailConfigured: hasSmtpConfiguration(),
+  audit
+});
+registerEmailAuthRoutes(app, {
+  db,
+  emailConfigured: hasSmtpConfiguration(),
+  hashPassword,
+  verifyPassword,
+  sendRegistrationCode: (to, code) => new SupportEmailService().sendRegistrationVerificationCode(to, code),
+  sendEmailVerificationCode: (to, code) => new SupportEmailService().sendEmailVerificationCode(to, code),
+  createSession: (req, res, user, storeId) => createAuthenticatedSession(req, res, user, storeId, false),
+  audit
+});
 const loginAttempts = new Map<string, { count: number; blockedUntil: number }>();
 const discountPinAttempts = new Map<string, { count: number; blockedUntil: number }>();
 const cashierPinAttempts = new Map<string, { count: number; blockedUntil: number }>();
@@ -1609,7 +1730,15 @@ function parseCookies(header: string | undefined) {
   return result;
 }
 
-function getStoresForUser(userId:number, role:string): StoreOption[] {
+function getStoresForUser(userId:number, role:string, isSuperadmin = false): StoreOption[] {
+  if (isSuperadmin) {
+    return db.prepare("SELECT id,name,address FROM stores WHERE active=1 ORDER BY name").all() as StoreOption[];
+  }
+  const membership = getSaasTenantMembership(db, userId);
+  if (membership) {
+    if (membership.accountStatus !== "active") return [];
+    return getSaasTenantStores(db, userId, membership.accountId, membership.role);
+  }
   if (role === "admin") {
     return db.prepare("SELECT id,name,address FROM stores WHERE active=1 ORDER BY name").all() as StoreOption[];
   }
@@ -1663,11 +1792,21 @@ function discountPayload(row: {
 }
 
 function authUserPayload(user:AuthUser) {
+  const subscription = user.tenantAccountId === undefined
+    ? null
+    : projectSaasSubscription(db, user.tenantAccountId);
   return {
     id:user.id,
     name:user.name,
     username:user.username,
     role:user.role,
+    isSuperadmin:Boolean(user.isSuperadmin),
+    organization: user.tenantAccountId ? {
+      id: user.tenantAccountId,
+      name: user.tenantAccountName,
+      role: user.tenantRole
+    } : null,
+    subscription,
     accessRoleId:user.accessRoleId,
     storeId:user.storeId,
     stores:user.stores,
@@ -1678,7 +1817,7 @@ function authUserPayload(user:AuthUser) {
 function createAuthenticatedSession(
   req: Request,
   res: Response,
-  user: Pick<AuthUser, "id" | "name" | "username" | "role" | "accessRoleId">,
+  user: Pick<AuthUser, "id" | "name" | "username" | "role" | "accessRoleId" | "isSuperadmin">,
   storeId: number,
   posMode: boolean
 ) {
@@ -1690,6 +1829,33 @@ function createAuthenticatedSession(
   const userAgent = String(req.headers["user-agent"] || "").trim().slice(0, 250);
   db.prepare("DELETE FROM sessions WHERE user_id=? AND expires_at<=?")
     .run(user.id, now.toISOString());
+  const membership = getSaasTenantMembership(db, user.id);
+  const terminalLimit = membership ? saasPlanLimit(membership.accountId, "terminals") : null;
+  if (membership && terminalLimit !== null) {
+    const activeTerminals = db.prepare(`
+      SELECT COUNT(DISTINCT session.id) AS count
+      FROM sessions session
+      JOIN saas_account_stores account_store ON account_store.store_id=session.store_id
+      WHERE account_store.account_id=? AND session.expires_at>?
+    `).get(membership.accountId, now.toISOString()) as { count: number };
+    if (activeTerminals.count >= terminalLimit) {
+      const revocation = issueTerminalRevocationChallenge(
+        db, membership.accountId, user.id, membership.role === "admin" && user.role === "admin", now
+      );
+      res.status(409).json({
+        code: "SAAS_LIMIT_REACHED",
+        error: `El plan permite hasta ${terminalLimit} terminal(es) con sesión activa.`,
+        ...(revocation ? {
+          terminalRevocationToken: revocation.token,
+          activeTerminals: revocation.sessions
+        } : {})
+      });
+      return;
+    }
+  }
+  if (membership) {
+    ensureDemoCatalogForAccount(db, membership.accountId, storeId, now.toISOString());
+  }
   const sessionId = randomUUID();
   db.prepare(`
     INSERT INTO sessions(id,user_id,store_id,pos_mode,expires_at,display_name,user_agent,created_at,last_seen_at)
@@ -1708,8 +1874,16 @@ function createAuthenticatedSession(
   res.setHeader("Set-Cookie", `pos_session=${sessionId}; HttpOnly; Path=/; SameSite=Lax${secureCookie}; Max-Age=28800`);
   res.json(authUserPayload({
     ...user,
+    ...(() => {
+      const membership = getSaasTenantMembership(db, user.id);
+      return membership ? {
+        tenantAccountId: membership.accountId,
+        tenantAccountName: membership.accountName,
+        tenantRole: membership.role
+      } : {};
+    })(),
     storeId,
-    stores: getStoresForUser(user.id, user.role),
+    stores: getStoresForUser(user.id, user.role, user.isSuperadmin === true || user.isSuperadmin === 1),
     posMode
   }));
 }
@@ -1719,17 +1893,35 @@ function audit(userId: number | undefined, action: string, entityType: string, e
     .run(userId ?? null, action, entityType, entityId, metadata ? JSON.stringify(metadata) : null, new Date().toISOString());
 }
 
-function systemCurrency(): "MXN" | "USD" {
-  const setting = db.prepare("SELECT value FROM system_settings WHERE key='currency'").get() as
-    | { value: string }
-    | undefined;
+function getSystemSetting(key: string, accountId?: number) {
+  if (accountId !== undefined) {
+    return db.prepare("SELECT value FROM saas_account_settings WHERE account_id=? AND key=?")
+      .get(accountId, key) as { value: string } | undefined;
+  }
+  return db.prepare("SELECT value FROM system_settings WHERE key=?").get(key) as { value: string } | undefined;
+}
+
+function saveSystemSetting(key: string, value: string, updatedAt: string, accountId?: number) {
+  if (accountId !== undefined) {
+    db.prepare(`
+      INSERT INTO saas_account_settings(account_id,key,value,updated_at) VALUES(?,?,?,?)
+      ON CONFLICT(account_id,key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+    `).run(accountId, key, value, updatedAt);
+    return;
+  }
+  db.prepare(`
+    INSERT INTO system_settings(key,value,updated_at) VALUES(?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+  `).run(key, value, updatedAt);
+}
+
+function systemCurrency(accountId?: number): "MXN" | "USD" {
+  const setting = getSystemSetting("currency", accountId);
   return setting?.value === "USD" ? "USD" : "MXN";
 }
 
-function paymentMethodSettings() {
-  const setting = db.prepare("SELECT value FROM system_settings WHERE key='payment_methods'").get() as
-    | { value: string }
-    | undefined;
+function paymentMethodSettings(accountId?: number) {
+  const setting = getSystemSetting("payment_methods", accountId);
   if (!setting) return defaultPaymentMethodSettings;
   let parsed: unknown;
   try {
@@ -1742,13 +1934,74 @@ function paymentMethodSettings() {
   return result.value;
 }
 
-function listCustomPaymentMethods(storeId?: number, includeInactive = false) {
+function getLoyaltyConfig(accountId?: number) {
+  if (accountId !== undefined) {
+    return db.prepare(`
+      SELECT 1 AS id,enabled,earn_amount,earn_points,redeem_points,redeem_amount,updated_at
+      FROM saas_account_loyalty_config WHERE account_id=?
+    `).get(accountId) ?? {
+      id: 1, enabled: 1, earn_amount: 10, earn_points: 1,
+      redeem_points: 100, redeem_amount: 1, updated_at: new Date(0).toISOString()
+    };
+  }
+  return db.prepare("SELECT * FROM loyalty_config WHERE id=1").get();
+}
+
+function saveLoyaltyConfig(
+  accountId: number | undefined,
+  config: { enabled: boolean; earnAmount: number; earnPoints: number; redeemPoints: number; redeemAmount: number },
+  updatedAt: string
+) {
+  if (accountId === undefined) {
+    db.prepare(`
+      UPDATE loyalty_config
+      SET enabled=?,earn_amount=?,earn_points=?,redeem_points=?,redeem_amount=?,updated_at=?
+      WHERE id=1
+    `).run(config.enabled ? 1 : 0, config.earnAmount, config.earnPoints, config.redeemPoints, config.redeemAmount, updatedAt);
+    return;
+  }
+  db.prepare(`
+    INSERT INTO saas_account_loyalty_config(
+      account_id,enabled,earn_amount,earn_points,redeem_points,redeem_amount,updated_at
+    ) VALUES(?,?,?,?,?,?,?)
+    ON CONFLICT(account_id) DO UPDATE SET
+      enabled=excluded.enabled,earn_amount=excluded.earn_amount,earn_points=excluded.earn_points,
+      redeem_points=excluded.redeem_points,redeem_amount=excluded.redeem_amount,updated_at=excluded.updated_at
+  `).run(accountId, config.enabled ? 1 : 0, config.earnAmount, config.earnPoints, config.redeemPoints, config.redeemAmount, updatedAt);
+}
+
+function configuredTaxRate(accountId?: number) {
+  const setting = getSystemSetting("tax_rate", accountId);
+  if (!setting) return DEFAULT_TAX_RATE;
+  const result = validateTaxRate(setting.value.trim() ? Number(setting.value) : Number.NaN);
+  if (!result.ok) throw new Error(result.error);
+  return result.value;
+}
+
+function showTaxRateInPos(accountId?: number) {
+  const setting = getSystemSetting("tax_rate_pos_visible", accountId);
+  if (!setting) return false;
+  if (setting.value !== "true" && setting.value !== "false") {
+    throw new Error("La configuración de visibilidad de la tasa de impuesto no es válida.");
+  }
+  return setting.value === "true";
+}
+
+function getStoreAccountId(storeId: number) {
+  return (db.prepare("SELECT account_id AS accountId FROM saas_account_stores WHERE store_id=?")
+    .get(storeId) as { accountId: number } | undefined)?.accountId;
+}
+
+function listCustomPaymentMethods(storeId?: number, includeInactive = false, accountId?: number, includeAllAccounts = false) {
+  const accountScope = includeAllAccounts
+    ? "1=1"
+    : accountId === undefined ? "cpm.account_id IS NULL" : "cpm.account_id=?";
   const methods = db.prepare(`
-    SELECT id,name,method_type AS type,active,all_stores AS allStores
-    FROM custom_payment_methods
-    ${includeInactive ? "" : "WHERE active=1"}
-    ORDER BY name COLLATE NOCASE,id
-  `).all() as Array<{ id: number; name: string; type: "card" | "cheque" | "other"; active: number; allStores: number }>;
+    SELECT cpm.id,cpm.name,cpm.method_type AS type,cpm.active,cpm.all_stores AS allStores
+    FROM custom_payment_methods cpm
+    WHERE ${includeInactive ? "1=1" : "cpm.active=1"} AND ${accountScope}
+    ORDER BY cpm.name COLLATE NOCASE,cpm.id
+  `).all(...(includeAllAccounts || accountId === undefined ? [] : [accountId])) as Array<{ id: number; name: string; type: "card" | "cheque" | "other"; active: number; allStores: number }>;
   const activeStoreIds = new Set((db.prepare("SELECT id FROM stores WHERE active=1").all() as Array<{ id: number }>)
     .map((store) => store.id));
   const assignedStores = db.prepare(`
@@ -1777,24 +2030,31 @@ function listCustomPaymentMethods(storeId?: number, includeInactive = false) {
 function isPaymentMethodAvailableAtStore(
   method: string,
   storeId: number,
-  enabledMethods = paymentMethodSettings()
+  enabledMethods = paymentMethodSettings(getStoreAccountId(storeId))
 ) {
   if (isPaymentMethodCode(method)) return enabledMethods[method];
-  return listCustomPaymentMethods(storeId).some((candidate) => candidate.name === method);
+  return listCustomPaymentMethods(storeId, false, getStoreAccountId(storeId)).some((candidate) => candidate.name === method);
 }
 
-function isKnownCustomPaymentMethod(method: string) {
-  return listCustomPaymentMethods(undefined, true).some((candidate) => candidate.name === method);
+function isKnownCustomPaymentMethod(method: string, storeId?: number) {
+  return listCustomPaymentMethods(
+    storeId,
+    true,
+    storeId === undefined ? undefined : getStoreAccountId(storeId),
+    storeId === undefined
+  ).some((candidate) => candidate.name === method);
 }
 
-function syncProductTaxes(productId: number, taxIds: unknown) {
+function syncProductTaxes(productId: number, taxIds: unknown, user?: AuthUser) {
   if (taxIds === undefined) return;
   if (!Array.isArray(taxIds) || taxIds.some((id) => !Number.isSafeInteger(id) || Number(id) <= 0)) {
     throw Object.assign(new Error("Los impuestos del artículo no son válidos."), { status: 400 });
   }
   const uniqueIds = [...new Set(taxIds as number[])];
+  const taxScope = user ? tenantDataScope(user, "t") : { sql: "1=1", params: [] as number[] };
   for (const taxId of uniqueIds) {
-    if (!db.prepare("SELECT id FROM taxes WHERE id=? AND active=1").get(taxId)) {
+    if (!db.prepare(`SELECT t.id FROM taxes t WHERE t.id=? AND t.active=1 AND ${taxScope.sql}`)
+      .get(taxId, ...taxScope.params)) {
       throw Object.assign(new Error("Uno de los impuestos seleccionados ya no está disponible."), { status: 409 });
     }
   }
@@ -1803,29 +2063,10 @@ function syncProductTaxes(productId: number, taxIds: unknown) {
   for (const taxId of uniqueIds) insert.run(productId, taxId);
 }
 
-function configuredTaxRate() {
-  const setting = db.prepare("SELECT value FROM system_settings WHERE key='tax_rate'").get() as
-    | { value: string }
-    | undefined;
-  if (!setting) return DEFAULT_TAX_RATE;
-  const result = validateTaxRate(setting.value.trim() ? Number(setting.value) : Number.NaN);
-  if (!result.ok) throw new Error(result.error);
-  return result.value;
-}
-
-function showTaxRateInPos() {
-  const setting = db.prepare("SELECT value FROM system_settings WHERE key='tax_rate_pos_visible'").get() as
-    | { value: string }
-    | undefined;
-  if (!setting) return false;
-  if (setting.value !== "true" && setting.value !== "false") {
-    throw new Error("La configuración de visibilidad de la tasa de impuesto no es válida.");
-  }
-  return setting.value === "true";
-}
-
 function applicableNamedTaxes(storeId: number) {
-  return listTaxes().filter((tax) =>
+  const accountId = getStoreAccountId(storeId);
+  const user = accountId === undefined ? {} : { tenantAccountId: accountId };
+  return listTaxes(user).filter((tax) =>
     tax.active && (tax.allStores || tax.storeIds.includes(storeId))
   );
 }
@@ -1874,8 +2115,8 @@ function requireUser(req: AuthRequest, res: Response, next: NextFunction) {
     : undefined;
   if (
     !sessionId ||
-    (!memorySession && !databaseSession) ||
-    (databaseSession && new Date(databaseSession.expires_at).getTime() <= Date.now()) ||
+    !databaseSession ||
+    new Date(databaseSession.expires_at).getTime() <= Date.now() ||
     (memorySession && memorySession.expiresAt <= Date.now())
   ) {
     if (sessionId) {
@@ -1901,7 +2142,7 @@ function requireUser(req: AuthRequest, res: Response, next: NextFunction) {
     });
   }
   const row = db.prepare(`
-    SELECT id,name,username,role,access_role_id AS accessRoleId,active
+    SELECT id,name,username,role,access_role_id AS accessRoleId,active,is_superadmin AS isSuperadmin
     FROM users WHERE id=?
   `).get(userId) as
     | Omit<AuthUser,"storeId"|"stores">
@@ -1910,7 +2151,31 @@ function requireUser(req: AuthRequest, res: Response, next: NextFunction) {
     res.status(401).json({ error: "Debes iniciar sesión para continuar." });
     return;
   }
-  const stores = getStoresForUser(row.id, row.role);
+  const membership = getSaasTenantMembership(db, row.id);
+  if (membership && membership.accountStatus !== "active") {
+    res.status(403).json({ error: "La organización está suspendida. Contacta al superadministrador." });
+    return;
+  }
+  if (membership && row.isSuperadmin !== 1 && !isSaasBillingRoute(req.originalUrl)) {
+    const subscription = projectSaasSubscription(db, membership.accountId);
+    if (!subscription.access_allowed) {
+      res.status(402).json({
+        code: "SAAS_SUBSCRIPTION_REQUIRED",
+        error: "La suscripción no está activa. Inicia una prueba o completa el pago para continuar."
+      });
+      return;
+    }
+    const entitlement = requiredSaasEntitlement(req.originalUrl.split("?", 1)[0], req.method);
+    if (!subscription.entitlements[entitlement]) {
+      res.status(403).json({
+        code: "SAAS_FEATURE_NOT_INCLUDED",
+        error: "La función solicitada no está incluida en el plan de esta organización.",
+        entitlement
+      });
+      return;
+    }
+  }
+  const stores = getStoresForUser(row.id, row.role, row.isSuperadmin === 1);
   if (!stores.some((store) => store.id === storeId)) {
     sessions.delete(sessionId);
     db.prepare("DELETE FROM sessions WHERE id=?").run(sessionId);
@@ -1918,16 +2183,86 @@ function requireUser(req: AuthRequest, res: Response, next: NextFunction) {
     return;
   }
   db.prepare("UPDATE sessions SET last_seen_at=? WHERE id=?").run(new Date().toISOString(), sessionId);
-  req.user = { ...row, storeId, stores, posMode };
+  req.user = {
+    ...row,
+    isSuperadmin: Boolean(row.isSuperadmin),
+    ...(membership ? {
+      tenantAccountId: membership.accountId,
+      tenantAccountName: membership.accountName,
+      tenantRole: membership.role
+    } : {}),
+    storeId,
+    stores,
+    posMode
+  };
   next();
 }
 
 function requireAdmin(req: AuthRequest, res: Response, next: NextFunction) {
-  if (req.user?.role !== "admin") {
+  if (
+    req.user?.isSuperadmin !== true &&
+    req.user?.isSuperadmin !== 1 &&
+    (req.user?.role !== "admin" || req.user.tenantAccountId !== undefined)
+  ) {
     res.status(403).json({ error: "Se requieren permisos de administrador." });
     return;
   }
   next();
+}
+
+function requireSuperadmin(req: AuthRequest, res: Response, next: NextFunction) {
+  if (req.user?.isSuperadmin !== true || req.user?.active !== 1) {
+    res.status(403).json({ error: "Se requieren permisos de superadministrador." });
+    return;
+  }
+  next();
+}
+
+function isSaasBillingRoute(originalUrl: string) {
+  const pathname = originalUrl.split("?", 1)[0].replace(/\/+$/, "") || "/";
+  return pathname === "/api/auth/me" ||
+    pathname === "/api/auth/logout" ||
+    pathname === "/api/saas" ||
+    pathname.startsWith("/api/saas/") ||
+    pathname === "/suscripciones" ||
+    pathname.startsWith("/suscripciones/");
+}
+
+function requiredSaasEntitlement(pathname: string, method: string) {
+  if (pathname.startsWith("/api/products") || pathname.startsWith("/api/categories") ||
+    pathname.startsWith("/api/modifiers")) return "catalog.management";
+  if (pathname.startsWith("/api/customers") || pathname.startsWith("/api/loyalty")) return "customers.management";
+  if (pathname.startsWith("/api/users")) return "employees.management";
+  if (pathname.startsWith("/api/purchase-orders")) return "purchases";
+  if (pathname.startsWith("/api/suppliers")) return "suppliers";
+  if (pathname.startsWith("/api/stock-transfers") || pathname.startsWith("/api/recipes") ||
+    pathname.startsWith("/api/productions") ||
+    /^\/api\/inventory\/(adjustments|valuation|history|receipt-history)(\/|$)/.test(pathname)) {
+    return "inventory.advanced";
+  }
+  if (pathname.startsWith("/api/inventory")) return "inventory.basic";
+  if (/^\/api\/reports\/(sales-by-employee|sales-by-discount|sales-by-payment-type|sales-by-modifier|taxes)(\/|$)/.test(pathname)) {
+    return "reports.advanced";
+  }
+  if (pathname.startsWith("/api/reports") || (pathname === "/api/sales" && method === "GET")) {
+    return "reports.essential";
+  }
+  if (pathname.startsWith("/api/loyverse")) return "integrations";
+  if (pathname.startsWith("/api/sales") || pathname.startsWith("/api/shifts") ||
+    pathname.startsWith("/api/open-tickets") || pathname.startsWith("/api/pos-settings")) {
+    return "pos.access";
+  }
+  return "backoffice.access";
+}
+
+function saasPlanLimit(accountId: number | undefined, limitName: string) {
+  if (accountId === undefined) return null;
+  const subscription = projectSaasSubscription(db, accountId);
+  if (!subscription.access_allowed) return null;
+  const value = subscription.limits[limitName];
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
 }
 
 function getRoleActionPermissions(role: ManagedRole): ActionPermission[] {
@@ -1982,9 +2317,9 @@ function getRoleWorkspaceAccess(role: ManagedRole): WorkspaceAccess {
     : { posAccess: true, backOfficeAccess: true };
 }
 
-function getUserWorkspaceAccess(user: Pick<AuthUser, "role" | "accessRoleId" | "posMode">) {
+function getUserWorkspaceAccess(user: Pick<AuthUser, "role" | "accessRoleId" | "posMode"> & { tenantRole?: AuthUser["tenantRole"] }) {
   const posMode = user.posMode === true;
-  if (user.role === "admin") {
+  if (user.role === "admin" || user.tenantRole === "admin") {
     return { posAccess: true, backOfficeAccess: !posMode };
   }
   if (!user.accessRoleId) {
@@ -2006,7 +2341,10 @@ function getUserWorkspaceAccess(user: Pick<AuthUser, "role" | "accessRoleId" | "
   };
 }
 
-function getUserActionPermissions(user: Pick<AuthUser, "role" | "accessRoleId">): ActionPermission[] {
+function getUserActionPermissions(user: Pick<AuthUser, "role" | "accessRoleId"> & { tenantRole?: AuthUser["tenantRole"] }): ActionPermission[] {
+  if (user.tenantRole === "admin") {
+    return organizationAdminPermissions();
+  }
   if (user.role === "admin") return actionPermissions.map(({ id }) => id);
   if (user.accessRoleId) {
     const role = db.prepare(`
@@ -2051,20 +2389,22 @@ registerMcpRoutes(app, db, {
     return user?.active === 1;
   },
   isAdmin(userId) {
-    const user = db.prepare("SELECT role FROM users WHERE id=? AND active=1").get(userId) as { role: string } | undefined;
-    return user?.role === "admin";
+    const user = db.prepare("SELECT role,is_superadmin FROM users WHERE id=? AND active=1").get(userId) as
+      | { role: string; is_superadmin: number }
+      | undefined;
+    return user?.role === "admin" || user?.is_superadmin === 1;
   },
   storeIsAccessible(userId, storeId) {
-    const user = db.prepare("SELECT id,role FROM users WHERE id=? AND active=1").get(userId) as
-      | { id: number; role: AuthUser["role"] }
+    const user = db.prepare("SELECT id,role,is_superadmin AS isSuperadmin FROM users WHERE id=? AND active=1").get(userId) as
+      | { id: number; role: AuthUser["role"]; isSuperadmin: number }
       | undefined;
-    return !!user && getStoresForUser(user.id, user.role).some((store) => store.id === storeId);
+    return !!user && getStoresForUser(user.id, user.role, user.isSuperadmin === 1).some((store) => store.id === storeId);
   },
   getUserStores(userId) {
-    const user = db.prepare("SELECT id,role FROM users WHERE id=? AND active=1").get(userId) as
-      | { id: number; role: AuthUser["role"] }
+    const user = db.prepare("SELECT id,role,is_superadmin AS isSuperadmin FROM users WHERE id=? AND active=1").get(userId) as
+      | { id: number; role: AuthUser["role"]; isSuperadmin: number }
       | undefined;
-    return user ? getStoresForUser(user.id, user.role).map(({ id, name }) => ({ id, name })) : [];
+    return user ? getStoresForUser(user.id, user.role, user.isSuperadmin === 1).map(({ id, name }) => ({ id, name })) : [];
   },
   userHasPermission(userId, permission) {
     const user = db.prepare("SELECT role,access_role_id AS accessRoleId FROM users WHERE id=? AND active=1").get(userId) as
@@ -2139,15 +2479,16 @@ function isValidProductUnitConfig(unitCode: unknown, packageUnitCode: unknown, p
   );
 }
 
-function getProductUnitConfig(productId: number): ProductUnitConfig | undefined {
+function getProductUnitConfig(productId: number, user: AuthUser): ProductUnitConfig | undefined {
+  const scope = tenantDataScope(user, "p");
   return db.prepare(`
-    SELECT unit_code AS unitCode,package_unit_code AS packageUnitCode,package_factor AS packageFactor
-    FROM products WHERE id=?
-  `).get(productId) as ProductUnitConfig | undefined;
+    SELECT p.unit_code AS unitCode,p.package_unit_code AS packageUnitCode,p.package_factor AS packageFactor
+    FROM products p WHERE p.id=? AND ${scope.sql}
+  `).get(productId, ...scope.params) as ProductUnitConfig | undefined;
 }
 
-function convertProductQuantity(productId: number, quantity: number, inputUnitCode?: unknown): number | null {
-  const config = getProductUnitConfig(productId);
+function convertProductQuantity(productId: number, quantity: number, inputUnitCode: unknown, user: AuthUser): number | null {
+  const config = getProductUnitConfig(productId, user);
   if (!config) return null;
   const sourceUnit = typeof inputUnitCode === "string" && inputUnitCode ? inputUnitCode : config.unitCode;
   if (!isValidQuantity(Math.abs(quantity), sourceUnit)) return null;
@@ -2159,11 +2500,12 @@ function convertProductQuantity(productId: number, quantity: number, inputUnitCo
     : null;
 }
 
-function productSkuExists(sku: string, exceptProductId?: number) {
+function productSkuExists(sku: string, exceptProductId: number | undefined, user: AuthUser) {
+  const scope = tenantDataScope(user, "p");
   return Boolean(db.prepare(`
-    SELECT id FROM products WHERE LOWER(sku)=LOWER(?) AND trim(sku)<>''
-      AND (? IS NULL OR id<>?) LIMIT 1
-  `).get(sku, exceptProductId ?? null, exceptProductId ?? null));
+    SELECT p.id FROM products p WHERE LOWER(p.sku)=LOWER(?) AND trim(p.sku)<>''
+      AND (? IS NULL OR p.id<>?) AND ${scope.sql} LIMIT 1
+  `).get(sku, exceptProductId ?? null, exceptProductId ?? null, ...scope.params));
 }
 
 function readInventoryImportMapping(rawMapping: string | undefined, headers: string[]): InventoryImportMapping | null {
@@ -2189,14 +2531,18 @@ function readInventoryImportMapping(rawMapping: string | undefined, headers: str
   return mapping;
 }
 
-function buildInventoryImportPlan(csv: string, mappingHeader: string | undefined) {
+function buildInventoryImportPlan(csv: string, mappingHeader: string | undefined, user: AuthUser) {
   const table = parseInventoryCsv(csv);
   const mapping = readInventoryImportMapping(mappingHeader, table.headers);
   if (!mapping) throw new Error("Selecciona encabezados diferentes para producto y existencias.");
-  const products = db.prepare("SELECT id,name,sku,active,unit_code AS unitCode FROM products").all() as Array<{
+  const productScope = tenantDataScope(user, "p");
+  const categoryScope = tenantDataScope(user, "c");
+  const products = db.prepare(`SELECT p.id,p.name,p.sku,p.active,p.unit_code AS unitCode FROM products p WHERE ${productScope.sql}`)
+    .all(...productScope.params) as Array<{
   id: number; name: string; sku: string; active: number; unitCode: string;
   }>;
-  const categories = db.prepare("SELECT id,name FROM categories WHERE active=1").all() as Array<{ id: number; name: string }>;
+  const categories = db.prepare(`SELECT c.id,c.name FROM categories c WHERE c.active=1 AND ${categoryScope.sql}`)
+    .all(...categoryScope.params) as Array<{ id: number; name: string }>;
   const plan = planInventoryImport(table, mapping, products, categories);
   return {
     headers: table.headers,
@@ -2205,13 +2551,14 @@ function buildInventoryImportPlan(csv: string, mappingHeader: string | undefined
   };
 }
 
-function inventoryImportFingerprint(csv: string, mapping: InventoryImportMapping, storeId: number) {
+function inventoryImportFingerprint(csv: string, mapping: InventoryImportMapping, storeId: number, user: AuthUser) {
+  const productScope = tenantDataScope(user, "p");
   const currentCatalog = db.prepare(`
     SELECT p.id,p.name,p.sku,p.price,p.category_id,p.active,p.unit_code,
            p.package_unit_code,p.package_factor,COALESCE(ss.quantity,0) AS stock
     FROM products p LEFT JOIN store_stock ss ON ss.product_id=p.id AND ss.store_id=?
-    ORDER BY p.id
-  `).all(storeId);
+    WHERE ${productScope.sql} ORDER BY p.id
+  `).all(storeId, ...productScope.params);
   return createHash("sha256")
     .update(csv)
     .update("\0")
@@ -2426,19 +2773,14 @@ function sendAiReportData(res: Response, data: unknown) {
   res.type("application/json").send(contents);
 }
 
-function csvEscape(value: unknown) {
-  const text = value === null || value === undefined ? "" : String(value);
-  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-}
-
 function csvResponse(res: Response, fileName: string, columns: string[], rows: Array<Record<string, unknown>>) {
-  const data = [
-    columns.join(","),
-    ...rows.map((row) => columns.map((column) => csvEscape(row[column])).join(","))
-  ].join("\r\n");
+  const data = serializeCsvRows([
+    columns,
+    ...rows.map((row) => columns.map((column) => row[column]))
+  ]);
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
-  res.send(`\ufeff${data}`);
+  res.send(data);
 }
 
 app.get("/api/health", (_req, res) => {
@@ -2455,36 +2797,15 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-app.get("/api/public/stores", (_req, res) => {
-  res.setHeader("Cache-Control", "no-store");
-  res.json(db.prepare("SELECT id,name FROM stores WHERE active=1 ORDER BY name").all());
-});
-
-app.get("/api/public/cashiers", (req, res) => {
-  const storeId = Number(req.query.storeId);
-  if (!Number.isSafeInteger(storeId) || storeId < 1) {
-    res.status(400).json({ error: "Selecciona una sucursal válida." });
-    return;
-  }
-  res.setHeader("Cache-Control", "no-store");
-  const cashiers = db.prepare(`
-    SELECT u.id,u.name,u.access_role_id AS accessRoleId
-    FROM users u
-    JOIN user_stores us ON us.user_id=u.id
-    JOIN stores s ON s.id=us.store_id AND s.active=1
-    JOIN cashier_login_pins pin ON pin.user_id=u.id
-    WHERE u.role='cashier' AND u.active=1 AND us.store_id=?
-    ORDER BY u.name,u.id
-  `).all(storeId) as Array<{ id:number; name:string; accessRoleId:string|null }>;
-  res.json(cashiers
-    .filter((cashier) => getUserWorkspaceAccess({ role: "cashier", accessRoleId: cashier.accessRoleId }).posAccess)
-    .map(({ id, name }) => ({ id, name })));
-});
-
 app.post("/api/auth/login", (req, res) => {
   const username = String(req.body?.username || "").trim();
   const password = String(req.body?.password || "");
-  const storeId = Number(req.body?.storeId);
+  const requestedStoreId = req.body?.storeId === undefined || req.body?.storeId === null || req.body?.storeId === ""
+    ? null
+    : Number(req.body.storeId);
+  if (requestedStoreId !== null && (!Number.isSafeInteger(requestedStoreId) || requestedStoreId < 1)) {
+    return res.status(400).json({ error: "Selecciona una sucursal válida." });
+  }
   const attemptKey = `${req.ip}:${username.toLowerCase()}`;
   const attempt = loginAttempts.get(attemptKey);
   if (attempt && attempt.blockedUntil > Date.now()) {
@@ -2492,13 +2813,28 @@ app.post("/api/auth/login", (req, res) => {
     res.status(429).json({ error: "Demasiados intentos. Espera antes de volver a iniciar sesión." });
     return;
   }
-  const row = db.prepare(`
-    SELECT id,name,username,password_hash,role,access_role_id AS accessRoleId,active
-    FROM users WHERE username=? AND active=1
-  `).get(username) as
-    | (AuthUser & { password_hash: string })
-    | undefined;
-  if (!row || !verifyPassword(password, row.password_hash)) {
+  let row: (AuthUser & { password_hash: string }) | undefined;
+  try {
+    row = db.prepare(`
+      SELECT id,name,username,password_hash,role,access_role_id AS accessRoleId,active,is_superadmin AS isSuperadmin
+      FROM users WHERE username=? COLLATE NOCASE AND active=1
+    `).get(username) as
+      | (AuthUser & { password_hash: string })
+      | undefined;
+  } catch (error) {
+    console.error("[auth] Login lookup failed:", error instanceof Error ? error.message : error);
+    return res.status(500).json({ error: "No se pudo consultar la cuenta de acceso." });
+  }
+  let passwordMatches = false;
+  if (row) {
+    try {
+      passwordMatches = verifyPassword(password, row.password_hash);
+    } catch (error) {
+      console.error("[auth] Password verification failed:", error instanceof Error ? error.message : error);
+      return res.status(500).json({ error: "No se pudo validar la contraseña." });
+    }
+  }
+  if (!row || !passwordMatches) {
     const nextAttempt = attempt && attempt.blockedUntil <= Date.now()
       ? { count: 1, blockedUntil: 0 }
       : { count: (attempt?.count || 0) + 1, blockedUntil: 0 };
@@ -2507,60 +2843,50 @@ app.post("/api/auth/login", (req, res) => {
     res.status(401).json({ error: "El nombre de usuario o la contraseña no son correctos." });
     return;
   }
-  if (!Number.isSafeInteger(storeId) || !getStoresForUser(row.id, row.role).some((store) => store.id === storeId)) {
-    res.status(403).json({ error: "No tienes acceso a la sucursal seleccionada." });
-    return;
-  }
   loginAttempts.delete(attemptKey);
-  createAuthenticatedSession(req, res, row, storeId, false);
+  const accessibleStores = getStoresForUser(row.id, row.role, row.isSuperadmin === 1);
+  if (requestedStoreId === null) {
+    if (accessibleStores.length === 0) {
+      return res.status(403).json({ error: "No tienes sucursales activas asignadas." });
+    }
+    if (accessibleStores.length > 1) {
+      return res.json({
+        requiresStoreSelection: true,
+        stores: accessibleStores.map(({ id, name }) => ({ id, name }))
+      });
+    }
+  }
+  const storeId = requestedStoreId ?? accessibleStores[0].id;
+  if (!accessibleStores.some((store) => store.id === storeId)) {
+    return res.status(403).json({ error: "No tienes acceso a la sucursal seleccionada." });
+  }
+  try {
+    createAuthenticatedSession(req, res, row, storeId, false);
+  } catch (error) {
+    console.error("[auth] Login session creation failed:", error instanceof Error ? error.message : error);
+    res.status(500).json({ error: "No se pudo crear la sesión de inicio." });
+  }
 });
 
-app.post("/api/auth/pin-login", (req, res) => {
-  const storeId = Number(req.body?.storeId);
-  const cashierId = Number(req.body?.cashierId);
-  const pin = typeof req.body?.pin === "string" ? req.body.pin : "";
-  if (!Number.isSafeInteger(storeId) || storeId < 1 ||
-    !Number.isSafeInteger(cashierId) || cashierId < 1 ||
-    !/^\d{4,6}$/.test(pin)) {
-    res.status(401).json({ error: "El cajero o el PIN no son correctos." });
-    return;
+app.delete("/api/auth/terminal-sessions/:id", (req, res) => {
+  const token = req.headers["x-terminal-revocation-token"];
+  const sessionId = String(req.params.id || "");
+  if (typeof token !== "string" || !sessionId) {
+    return res.status(400).json({ error: "No se pudo validar la autorización para cerrar esta terminal." });
   }
+  const revoked = revokeTenantTerminalSession(db, sessions, token, sessionId);
+  if (!revoked) return res.status(404).json({ error: "La sesión ya no está activa o la autorización expiró. Intenta iniciar sesión de nuevo." });
+  audit(revoked.userId, "pos_session.revoke_at_limit", "pos_session", sessionId, { accountId: revoked.accountId });
+  res.status(204).send();
+});
 
-  const attemptKey = `${req.ip}:${cashierId}`;
-  const attempt = cashierPinAttempts.get(attemptKey);
-  if (attempt && attempt.blockedUntil > Date.now()) {
-    res.setHeader("Retry-After", String(Math.ceil((attempt.blockedUntil - Date.now()) / 1000)));
-    res.status(429).json({ error: "Demasiados intentos. Espera antes de volver a intentarlo." });
-    return;
-  }
-  const cashier = db.prepare(`
-    SELECT u.id,u.name,u.username,u.role,u.access_role_id AS accessRoleId,pin.pin_hash AS pinHash
-    FROM users u
-    JOIN user_stores us ON us.user_id=u.id
-    JOIN stores s ON s.id=us.store_id AND s.active=1
-    JOIN cashier_login_pins pin ON pin.user_id=u.id
-    WHERE u.id=? AND us.store_id=? AND u.role='cashier' AND u.active=1
-  `).get(cashierId, storeId) as
-    | Pick<AuthUser, "id" | "name" | "username" | "role" | "accessRoleId"> & { pinHash: string }
-    | undefined;
-  if (!cashier || !verifyPassword(pin, cashier.pinHash) ||
-    !getUserWorkspaceAccess(cashier).posAccess) {
-    const nextAttempt = attempt && attempt.blockedUntil <= Date.now()
-      ? { count: 1, blockedUntil: 0 }
-      : { count: (attempt?.count || 0) + 1, blockedUntil: 0 };
-    if (nextAttempt.count >= 5) nextAttempt.blockedUntil = Date.now() + 15 * 60 * 1000;
-    cashierPinAttempts.set(attemptKey, nextAttempt);
-    if (nextAttempt.blockedUntil > Date.now()) {
-      res.setHeader("Retry-After", String(Math.ceil((nextAttempt.blockedUntil - Date.now()) / 1000)));
-      res.status(429).json({ error: "Demasiados intentos. Espera antes de volver a intentarlo." });
-      return;
-    }
-    res.status(401).json({ error: "El cajero o el PIN no son correctos." });
-    return;
-  }
-
-  cashierPinAttempts.delete(attemptKey);
-  createAuthenticatedSession(req, res, cashier, storeId, true);
+registerPinLoginRoute(app, {
+  db,
+  attempts: cashierPinAttempts,
+  verifyPin: verifyPassword,
+  getStoresForUser,
+  hasPosAccess: (user) => getUserWorkspaceAccess(user).posAccess,
+  createSession: (req, res, user, storeId) => createAuthenticatedSession(req, res, user, storeId, true)
 });
 
 app.post("/api/auth/logout", requireUser, (req: AuthRequest, res) => {
@@ -2920,15 +3246,19 @@ app.get("/api/app-errors", requireUser, requireAdmin, (_req, res) => {
 });
 
 app.get("/api/products", requireUser, (req:AuthRequest, res) => {
+  if (req.user!.tenantAccountId !== undefined) {
+    ensureDemoCatalogForAccount(db, req.user!.tenantAccountId, req.user!.storeId, new Date().toISOString());
+  }
+  const productScope = tenantDataScope(req.user!, "p");
   const rows = db.prepare(`
     SELECT p.id,p.name,p.sku,p.price,p.variable_price AS variablePrice,
            p.track_stock AS trackStock,c.name AS category,p.color1,p.color2,
            p.unit_code AS unitCode,p.package_unit_code AS packageUnitCode,p.package_factor AS packageFactor,
-           COALESCE(ss.quantity,0) AS stock,p.active
+           COALESCE(ss.quantity,0) AS stock,p.active,p.is_demo AS isDemo
     FROM products p LEFT JOIN categories c ON c.id=p.category_id
     LEFT JOIN store_stock ss ON ss.product_id=p.id AND ss.store_id=?
-    WHERE p.active=1 ORDER BY p.name
-  `).all(req.user!.storeId);
+    WHERE p.active=1 AND ${productScope.sql} ORDER BY p.name
+  `).all(req.user!.storeId, ...productScope.params);
   res.json(rows.map((row) => {
     const taxIds = (db.prepare(`
       SELECT tax_id AS taxId FROM product_taxes WHERE product_id=? ORDER BY tax_id
@@ -2937,26 +3267,39 @@ app.get("/api/products", requireUser, (req:AuthRequest, res) => {
       ...row,
       trackStock: Number(row.trackStock) === 1,
       variablePrice: Number(row.variablePrice) === 1,
+      isDemo: Number(row.isDemo) === 1,
       taxIds
     };
   }));
 });
 
+app.post("/api/demo-products/clear", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
+  const accountId = req.user?.tenantAccountId ?? null;
+  const archivedCount = archiveDemoProducts(db, accountId);
+  audit(req.user?.id, "product.demo.archive", "demo_products", accountId === null ? "legacy" : String(accountId), {
+    archivedCount
+  });
+  res.json({ archivedCount });
+});
+
 app.get("/api/products/:id/modifiers", requireUser, (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del artículo no es válido." });
+  const productScope = tenantDataScope(req.user!, "p");
+  const modifierScope = tenantDataScope(req.user!, "mg");
   const groups = db.prepare(`
     SELECT mg.id,mg.name,mg.required,mg.min_selections AS minSelections,mg.max_selections AS maxSelections
     FROM product_modifiers pm
     JOIN modifier_groups mg ON mg.id=pm.group_id
-    WHERE pm.product_id=? AND mg.active=1 AND (
+    JOIN products p ON p.id=pm.product_id
+    WHERE pm.product_id=? AND ${productScope.sql} AND ${modifierScope.sql} AND mg.active=1 AND (
       mg.available_in_all_stores=1 OR EXISTS (
         SELECT 1 FROM modifier_group_stores mgs
         WHERE mgs.group_id=mg.id AND mgs.store_id=?
       )
     )
     ORDER BY mg.name
-  `).all(id, req.user!.storeId) as any[];
+  `).all(id, ...productScope.params, ...modifierScope.params, req.user!.storeId) as any[];
   for (const group of groups) {
     group.options = db.prepare(`
       SELECT id,name,price_adjustment AS priceAdjustment
@@ -2969,20 +3312,24 @@ app.get("/api/products/:id/modifiers", requireUser, (req: AuthRequest, res) => {
 app.get("/api/products/:id/variants", requireUser, (req:AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del artículo no es válido." });
+  const productScope = tenantDataScope(req.user!, "p");
   const rows = db.prepare(`
     SELECT v.id,v.name,v.sku,v.price_adjustment AS priceAdjustment,v.variable_price AS variablePrice,
            COALESCE(vs.quantity,0) AS stock,v.active
     FROM product_variants v
     LEFT JOIN variant_stock vs ON vs.variant_id=v.id AND vs.store_id=?
-    WHERE v.product_id=? AND v.active=1
+    JOIN products p ON p.id=v.product_id
+    WHERE v.product_id=? AND ${productScope.sql} AND v.active=1
     ORDER BY v.name
-  `).all(req.user!.storeId, id) as Array<Record<string, unknown>>;
+  `).all(req.user!.storeId, id, ...productScope.params) as Array<Record<string, unknown>>;
   res.json(rows.map((row) => ({ ...row, variablePrice: Number(row.variablePrice) === 1 })));
 });
 
 app.post("/api/products/:id/variants", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const productId = Number(param(req));
-  const product = db.prepare("SELECT id,name,unit_code AS unitCode FROM products WHERE id=? AND active=1").get(productId) as
+  const productScope = tenantDataScope(req.user!, "p");
+  const product = db.prepare(`SELECT p.id,p.name,p.unit_code AS unitCode FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+    .get(productId, ...productScope.params) as
     | { id: number; name: string; unitCode: string }
     | undefined;
   if (!product) return res.status(404).json({ error: "No se encontró el artículo." });
@@ -3013,10 +3360,12 @@ app.post("/api/products/:id/variants", requireUser, requirePermission("manage_ca
 
 app.put("/api/product-variants/:id", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = Number(param(req));
+  const productScope = tenantDataScope(req.user!, "p");
   const variant = db.prepare(`
     SELECT v.id,v.product_id,v.name,v.sku,v.price_adjustment,p.unit_code AS unitCode
-    FROM product_variants v JOIN products p ON p.id=v.product_id WHERE v.id=? AND v.active=1
-  `).get(id) as
+    FROM product_variants v JOIN products p ON p.id=v.product_id
+    WHERE v.id=? AND v.active=1 AND ${productScope.sql}
+  `).get(id, ...productScope.params) as
     | { id:number; product_id:number; name:string; sku:string; price_adjustment:number; unitCode:string }
     | undefined;
   if (!variant) return res.status(404).json({ error: "No se encontró la variante." });
@@ -3044,7 +3393,12 @@ app.put("/api/product-variants/:id", requireUser, requirePermission("manage_cata
 
 app.delete("/api/product-variants/:id", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = Number(param(req));
-  const variant = db.prepare("SELECT id,name FROM product_variants WHERE id=? AND active=1").get(id) as
+  const productScope = tenantDataScope(req.user!, "p");
+  const variant = db.prepare(`
+    SELECT v.id,v.name FROM product_variants v
+    JOIN products p ON p.id=v.product_id
+    WHERE v.id=? AND v.active=1 AND ${productScope.sql}
+  `).get(id, ...productScope.params) as
     | { id:number; name:string }
     | undefined;
   if (!variant) return res.status(404).json({ error: "No se encontró la variante." });
@@ -3053,40 +3407,51 @@ app.delete("/api/product-variants/:id", requireUser, requirePermission("manage_c
   res.status(204).send();
 });
 
-app.get("/api/categories", requireUser, (_req, res) => {
-  res.json(["All", ...db.prepare("SELECT name FROM categories WHERE active=1 ORDER BY name").all().map((row: any) => row.name)]);
+app.get("/api/categories", requireUser, (req: AuthRequest, res) => {
+  if (req.user!.tenantAccountId !== undefined) {
+    ensureDemoCatalogForAccount(db, req.user!.tenantAccountId, req.user!.storeId, new Date().toISOString());
+  }
+  const scope = tenantDataScope(req.user!, "c");
+  res.json(["All", ...db.prepare(`SELECT name FROM categories c WHERE active=1 AND ${scope.sql} ORDER BY name`)
+    .all(...scope.params).map((row: any) => row.name)]);
 });
 
-app.get("/api/categories/colors", requireUser, (_req, res) => {
-  res.json(db.prepare("SELECT name,color FROM categories WHERE active=1 ORDER BY name").all());
+app.get("/api/categories/colors", requireUser, (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "c");
+  res.json(db.prepare(`SELECT name,color FROM categories c WHERE active=1 AND ${scope.sql} ORDER BY name`)
+    .all(...scope.params));
 });
 
-app.get("/api/categories/manage", requireUser, requirePermission("manage_catalog"), (_req, res) => {
+app.get("/api/categories/manage", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "c");
+  const productScope = tenantDataScope(req.user!, "p");
+  const storeScope = tenantDataScope(req.user!, "s");
   res.json(db.prepare(`
     SELECT c.id,c.name,c.color,c.active,
-           COUNT(DISTINCT p.id) AS productCount,
-           COUNT(DISTINCT kp.id) AS printerCount
+           (SELECT COUNT(*) FROM products p WHERE p.category_id=c.id AND ${productScope.sql}) AS productCount,
+           (SELECT COUNT(*) FROM kitchen_printers kp
+            JOIN stores s ON s.id=kp.store_id
+            WHERE kp.category_id=c.id AND ${storeScope.sql}) AS printerCount
     FROM categories c
-    LEFT JOIN products p ON p.category_id=c.id
-    LEFT JOIN kitchen_printers kp ON kp.category_id=c.id
-    GROUP BY c.id
+    WHERE ${scope.sql}
     ORDER BY c.active DESC,c.name COLLATE NOCASE
-  `).all());
+  `).all(...productScope.params, ...storeScope.params, ...scope.params));
 });
 
 app.get("/api/modifiers", requireUser, (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "mg");
   const groups = db.prepare(`
     SELECT mg.id,mg.name,mg.required,mg.min_selections AS minSelections,
            mg.max_selections AS maxSelections
     FROM modifier_groups mg
-    WHERE mg.active=1 AND (
+    WHERE mg.active=1 AND ${scope.sql} AND (
       mg.available_in_all_stores=1 OR EXISTS (
         SELECT 1 FROM modifier_group_stores mgs
         WHERE mgs.group_id=mg.id AND mgs.store_id=?
       )
     )
     ORDER BY mg.name
-  `).all(req.user!.storeId) as any[];
+  `).all(...scope.params, req.user!.storeId) as any[];
   for (const group of groups) {
     group.options = db.prepare(`
       SELECT id,name,price_adjustment AS priceAdjustment
@@ -3096,12 +3461,13 @@ app.get("/api/modifiers", requireUser, (req: AuthRequest, res) => {
   res.json(groups);
 });
 
-app.get("/api/modifiers/manage", requireUser, requirePermission("manage_catalog"), (_req, res) => {
+app.get("/api/modifiers/manage", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "mg");
   const groups = db.prepare(`
-    SELECT id,name,required,min_selections AS minSelections,max_selections AS maxSelections,
-           available_in_all_stores AS availableInAllStores,active
-    FROM modifier_groups ORDER BY active DESC,name
-  `).all() as any[];
+    SELECT mg.id,mg.name,mg.required,mg.min_selections AS minSelections,mg.max_selections AS maxSelections,
+           mg.available_in_all_stores AS availableInAllStores,mg.active
+    FROM modifier_groups mg WHERE ${scope.sql} ORDER BY mg.active DESC,mg.name
+  `).all(...scope.params) as any[];
   for (const group of groups) {
     group.storeIds = db.prepare(`
       SELECT mgs.store_id AS id
@@ -3116,35 +3482,38 @@ app.get("/api/modifiers/manage", requireUser, requirePermission("manage_catalog"
   res.json(groups);
 });
 
-function persistModifierGroup(input: ModifierGroupInput, groupId: number | undefined, userId: number) {
+function persistModifierGroup(input: ModifierGroupInput, groupId: number | undefined, user: AuthUser) {
+  const scope = tenantDataScope(user, "mg");
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (groupId !== undefined && !db.prepare("SELECT id FROM modifier_groups WHERE id=?").get(groupId)) {
+    if (groupId !== undefined && !db.prepare(`SELECT mg.id FROM modifier_groups mg WHERE mg.id=? AND ${scope.sql}`)
+      .get(groupId, ...scope.params)) {
       throw Object.assign(new Error("No se encontró el grupo de opciones."), { status: 404 });
     }
     const duplicate = db.prepare(`
-      SELECT id FROM modifier_groups WHERE name=? COLLATE NOCASE AND (? IS NULL OR id<>?)
-    `).get(input.name, groupId ?? null, groupId ?? null);
+      SELECT mg.id FROM modifier_groups mg
+      WHERE mg.name=? COLLATE NOCASE AND (? IS NULL OR mg.id<>?) AND ${scope.sql}
+    `).get(input.name, groupId ?? null, groupId ?? null, ...scope.params);
     if (duplicate) throw Object.assign(new Error("Ya existe un grupo de opciones con ese nombre."), { status: 409 });
 
     let savedGroupId: number;
     if (groupId === undefined) {
       const result = db.prepare(`
-        INSERT INTO modifier_groups(name,required,min_selections,max_selections,available_in_all_stores,active,created_at)
-        VALUES(?,?,?,?,?,1,?)
+        INSERT INTO modifier_groups(name,required,min_selections,max_selections,available_in_all_stores,active,created_at,account_id)
+        VALUES(?,?,?,?,?,1,?,?)
       `).run(
         input.name, input.required ? 1 : 0, input.minSelections, input.maxSelections,
-        input.availableInAllStores ? 1 : 0, new Date().toISOString()
+        input.availableInAllStores ? 1 : 0, new Date().toISOString(), user.tenantAccountId ?? null
       );
       savedGroupId = Number(result.lastInsertRowid);
     } else {
       db.prepare(`
         UPDATE modifier_groups
         SET name=?,required=?,min_selections=?,max_selections=?,available_in_all_stores=?
-        WHERE id=?
+        WHERE id=? AND ${scope.sql}
       `).run(
         input.name, input.required ? 1 : 0, input.minSelections, input.maxSelections,
-        input.availableInAllStores ? 1 : 0, groupId
+        input.availableInAllStores ? 1 : 0, groupId, ...scope.params
       );
       savedGroupId = groupId;
     }
@@ -3191,7 +3560,7 @@ function persistModifierGroup(input: ModifierGroupInput, groupId: number | undef
     for (const option of activeOptions) {
       if (!retainedOptionIds.has(option.id)) deactivateOption.run(option.id);
     }
-    audit(userId, groupId === undefined ? "modifier.create" : "modifier.update", "modifier_group", String(savedGroupId), {
+    audit(user.id, groupId === undefined ? "modifier.create" : "modifier.update", "modifier_group", String(savedGroupId), {
       name: input.name,
       required: input.required,
       minSelections: input.minSelections,
@@ -3209,6 +3578,11 @@ function persistModifierGroup(input: ModifierGroupInput, groupId: number | undef
 }
 
 function modifierGroupInput(value: unknown, user: AuthUser, groupId?: number) {
+  const scope = tenantDataScope(user, "mg");
+  if (groupId !== undefined && !db.prepare(`SELECT mg.id FROM modifier_groups mg WHERE mg.id=? AND ${scope.sql}`)
+    .get(groupId, ...scope.params)) {
+    return { ok: false as const, error: "No se encontró el grupo de opciones." };
+  }
   const knownStoreIds = (db.prepare("SELECT id FROM stores").all() as Array<{ id: number }>)
     .map((store) => store.id);
   const parsed = validateModifierGroupInput(value, knownStoreIds);
@@ -3229,7 +3603,7 @@ app.post("/api/modifiers", requireUser, requirePermission("manage_catalog"), (re
   const parsed = modifierGroupInput(req.body, req.user!);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   try {
-    const id = persistModifierGroup(parsed.value, undefined, req.user!.id);
+    const id = persistModifierGroup(parsed.value, undefined, req.user!);
     res.status(201).json(db.prepare(`
       SELECT id,name,required,min_selections AS minSelections,max_selections AS maxSelections,
              available_in_all_stores AS availableInAllStores,active
@@ -3248,7 +3622,7 @@ app.put("/api/modifiers/:id", requireUser, requirePermission("manage_catalog"), 
   const parsed = modifierGroupInput(req.body, req.user!, groupId);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   try {
-    const id = persistModifierGroup(parsed.value, groupId, req.user!.id);
+    const id = persistModifierGroup(parsed.value, groupId, req.user!);
     res.json(db.prepare(`
       SELECT id,name,required,min_selections AS minSelections,max_selections AS maxSelections,
              available_in_all_stores AS availableInAllStores,active
@@ -3262,11 +3636,13 @@ app.put("/api/modifiers/:id", requireUser, requirePermission("manage_catalog"), 
 app.post("/api/modifiers/:id/archive", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del grupo de opciones no es válido." });
-  const group = db.prepare("SELECT id,name,active FROM modifier_groups WHERE id=?").get(id) as
+  const scope = tenantDataScope(req.user!, "mg");
+  const group = db.prepare(`SELECT mg.id,mg.name,mg.active FROM modifier_groups mg WHERE mg.id=? AND ${scope.sql}`)
+    .get(id, ...scope.params) as
     { id: number; name: string; active: number } | undefined;
   if (!group) return res.status(404).json({ error: "No se encontró el grupo de opciones." });
   if (!group.active) return res.status(409).json({ error: "El grupo de opciones ya está retirado." });
-  db.prepare("UPDATE modifier_groups SET active=0 WHERE id=?").run(id);
+  db.prepare(`UPDATE modifier_groups SET active=0 WHERE id=? AND ${scope.sql}`).run(id, ...scope.params);
   audit(req.user?.id, "modifier.archive", "modifier_group", String(id), { name: group.name });
   res.json({ id, active: 0 });
 });
@@ -3274,11 +3650,13 @@ app.post("/api/modifiers/:id/archive", requireUser, requirePermission("manage_ca
 app.post("/api/modifiers/:id/restore", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del grupo de opciones no es válido." });
-  const group = db.prepare("SELECT id,name,active FROM modifier_groups WHERE id=?").get(id) as
+  const scope = tenantDataScope(req.user!, "mg");
+  const group = db.prepare(`SELECT mg.id,mg.name,mg.active FROM modifier_groups mg WHERE mg.id=? AND ${scope.sql}`)
+    .get(id, ...scope.params) as
     { id: number; name: string; active: number } | undefined;
   if (!group) return res.status(404).json({ error: "No se encontró el grupo de opciones." });
   if (group.active) return res.status(409).json({ error: "El grupo de opciones ya está activo." });
-  db.prepare("UPDATE modifier_groups SET active=1 WHERE id=?").run(id);
+  db.prepare(`UPDATE modifier_groups SET active=1 WHERE id=? AND ${scope.sql}`).run(id, ...scope.params);
   audit(req.user?.id, "modifier.restore", "modifier_group", String(id), { name: group.name });
   res.json({ id, active: 1 });
 });
@@ -3286,7 +3664,11 @@ app.post("/api/modifiers/:id/restore", requireUser, requirePermission("manage_ca
 app.post("/api/modifiers/:id/assign", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const groupId = Number(param(req));
   const productIds = req.body?.productIds;
-  if (!Number.isSafeInteger(groupId) || !db.prepare("SELECT id FROM modifier_groups WHERE id=? AND active=1").get(groupId)) {
+  const groupScope = tenantDataScope(req.user!, "mg");
+  const productScope = tenantDataScope(req.user!, "p");
+  if (!Number.isSafeInteger(groupId) ||
+    !db.prepare(`SELECT mg.id FROM modifier_groups mg WHERE mg.id=? AND mg.active=1 AND ${groupScope.sql}`)
+      .get(groupId, ...groupScope.params)) {
     return res.status(404).json({ error: "No se encontró el grupo de opciones." });
   }
   if (!Array.isArray(productIds) || !productIds.every((id) => Number.isSafeInteger(id) && id > 0)) {
@@ -3296,7 +3678,8 @@ app.post("/api/modifiers/:id/assign", requireUser, requirePermission("manage_cat
   try {
     const insert = db.prepare("INSERT OR IGNORE INTO product_modifiers(product_id,group_id) VALUES(?,?)");
     for (const productId of productIds) {
-      if (!db.prepare("SELECT id FROM products WHERE id=? AND active=1").get(productId)) {
+      if (!db.prepare(`SELECT p.id FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+        .get(productId, ...productScope.params)) {
         throw Object.assign(new Error("El identificador de un artículo no es válido."), { status: 400 });
       }
       insert.run(productId, groupId);
@@ -3316,6 +3699,12 @@ app.delete("/api/modifiers/:id/assign/:productId", requireUser, requirePermissio
   if (!Number.isSafeInteger(groupId) || groupId < 1 || !Number.isSafeInteger(productId) || productId < 1) {
     return res.status(400).json({ error: "El identificador de la opción o del artículo no es válido." });
   }
+  const groupScope = tenantDataScope(req.user!, "mg");
+  const productScope = tenantDataScope(req.user!, "p");
+  if (!db.prepare(`SELECT id FROM modifier_groups mg WHERE mg.id=? AND ${groupScope.sql}`).get(groupId, ...groupScope.params) ||
+    !db.prepare(`SELECT id FROM products p WHERE p.id=? AND ${productScope.sql}`).get(productId, ...productScope.params)) {
+    return res.status(404).json({ error: "No se encontró la asignación del artículo." });
+  }
   db.prepare("DELETE FROM product_modifiers WHERE group_id=? AND product_id=?").run(groupId, productId);
   audit(req.user?.id, "modifier.unassign", "modifier_group", String(groupId), { productId });
   res.status(204).send();
@@ -3327,9 +3716,13 @@ app.post("/api/categories", requireUser, requirePermission("manage_catalog"), (r
   const colorParsed = validateCategoryColor(req.body?.color ?? "#9e9e9e");
   if (!colorParsed.ok) return res.status(400).json({ error: colorParsed.error });
   const name = parsed.value;
-  const duplicate = db.prepare("SELECT id FROM categories WHERE name=? COLLATE NOCASE").get(name);
+  const accountId = req.user!.tenantAccountId ?? null;
+  const scope = tenantDataScope(req.user!, "c");
+  const duplicate = db.prepare(`SELECT id FROM categories c WHERE name=? COLLATE NOCASE AND ${scope.sql}`)
+    .get(name, ...scope.params);
   if (duplicate) return res.status(409).json({ error: "Ya existe una categoría con ese nombre." });
-  const result = db.prepare("INSERT INTO categories(name,color) VALUES(?,?)").run(name, colorParsed.value);
+  const result = db.prepare("INSERT INTO categories(name,color,account_id) VALUES(?,?,?)")
+    .run(name, colorParsed.value, accountId);
   audit(req.user?.id, "category.create", "category", String(result.lastInsertRowid), { name, color: colorParsed.value });
   res.status(201).json({ id: result.lastInsertRowid, name, color: colorParsed.value, active: 1 });
 });
@@ -3337,7 +3730,9 @@ app.post("/api/categories", requireUser, requirePermission("manage_catalog"), (r
 app.put("/api/categories/:id", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador de la categoría no es válido." });
-  const category = db.prepare("SELECT id,name,color,active FROM categories WHERE id=?").get(id) as
+  const scope = tenantDataScope(req.user!, "c");
+  const category = db.prepare(`SELECT c.id,c.name,c.color,c.active FROM categories c WHERE c.id=? AND ${scope.sql}`)
+    .get(id, ...scope.params) as
     { id: number; name: string; color: string; active: number } | undefined;
   if (!category) return res.status(404).json({ error: "No se encontró la categoría." });
   const parsed = validateCategoryName(req.body?.name);
@@ -3345,9 +3740,11 @@ app.put("/api/categories/:id", requireUser, requirePermission("manage_catalog"),
   const colorParsed = validateCategoryColor(req.body?.color ?? category.color);
   if (!colorParsed.ok) return res.status(400).json({ error: colorParsed.error });
   const name = parsed.value;
-  const duplicate = db.prepare("SELECT id FROM categories WHERE name=? COLLATE NOCASE AND id<>?").get(name, id);
+  const duplicate = db.prepare(`SELECT id FROM categories c WHERE name=? COLLATE NOCASE AND id<>? AND ${scope.sql}`)
+    .get(name, id, ...scope.params);
   if (duplicate) return res.status(409).json({ error: "Ya existe una categoría con ese nombre." });
-  db.prepare("UPDATE categories SET name=?,color=? WHERE id=?").run(name, colorParsed.value, id);
+  db.prepare(`UPDATE categories SET name=?,color=? WHERE id=? AND ${scope.sql}`)
+    .run(name, colorParsed.value, id, ...scope.params);
   audit(req.user?.id, "category.update", "category", String(id), {
     previousName: category.name, name, previousColor: category.color, color: colorParsed.value
   });
@@ -3358,23 +3755,30 @@ app.post("/api/categories/archive", requireUser, requirePermission("manage_catal
   const parsed = validateCategoryIds(req.body?.categoryIds);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   const ids = parsed.value;
+  const scope = tenantDataScope(req.user!, "c");
   try {
     db.exec("BEGIN IMMEDIATE");
-    const findCategory = db.prepare("SELECT id,name,active FROM categories WHERE id=?");
-    const findProduct = db.prepare("SELECT id FROM products WHERE category_id=? LIMIT 1");
-    const findPrinter = db.prepare("SELECT id FROM kitchen_printers WHERE category_id=? LIMIT 1");
-    const archive = db.prepare("UPDATE categories SET active=0 WHERE id=?");
+    const findCategory = db.prepare(`SELECT c.id,c.name,c.active FROM categories c WHERE c.id=? AND ${scope.sql}`);
+    const productScope = tenantDataScope(req.user!, "p");
+    const storeScope = tenantDataScope(req.user!, "s");
+    const findProduct = db.prepare(`SELECT p.id FROM products p WHERE p.category_id=? AND ${productScope.sql} LIMIT 1`);
+    const findPrinter = db.prepare(`
+      SELECT kp.id FROM kitchen_printers kp
+      JOIN stores s ON s.id=kp.store_id
+      WHERE kp.category_id=? AND ${storeScope.sql} LIMIT 1
+    `);
+    const archive = db.prepare(`UPDATE categories SET active=0 WHERE id=? AND ${scope.sql}`);
     for (const id of ids) {
-      const category = findCategory.get(id) as { id: number; name: string; active: number } | undefined;
+      const category = findCategory.get(id, ...scope.params) as { id: number; name: string; active: number } | undefined;
       if (!category) throw Object.assign(new Error("No se encontró una de las categorías seleccionadas."), { status: 404 });
       if (!category.active) throw Object.assign(new Error(`La categoría "${category.name}" ya está retirada.`), { status: 409 });
-      if (findProduct.get(id)) {
+      if (findProduct.get(id, ...productScope.params)) {
         throw Object.assign(new Error(`No se puede retirar "${category.name}" mientras tenga artículos asignados.`), { status: 409 });
       }
-      if (findPrinter.get(id)) {
+      if (findPrinter.get(id, ...storeScope.params)) {
         throw Object.assign(new Error(`No se puede retirar "${category.name}" mientras tenga una impresora de cocina asignada.`), { status: 409 });
       }
-      archive.run(id);
+      archive.run(id, ...scope.params);
       audit(req.user?.id, "category.archive", "category", String(id), { name: category.name });
     }
     db.exec("COMMIT");
@@ -3388,11 +3792,13 @@ app.post("/api/categories/archive", requireUser, requirePermission("manage_catal
 app.post("/api/categories/:id/restore", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador de la categoría no es válido." });
-  const category = db.prepare("SELECT id,name,active FROM categories WHERE id=?").get(id) as
+  const scope = tenantDataScope(req.user!, "c");
+  const category = db.prepare(`SELECT c.id,c.name,c.active FROM categories c WHERE c.id=? AND ${scope.sql}`)
+    .get(id, ...scope.params) as
     { id: number; name: string; active: number } | undefined;
   if (!category) return res.status(404).json({ error: "No se encontró la categoría." });
   if (category.active) return res.status(409).json({ error: "La categoría ya está activa." });
-  db.prepare("UPDATE categories SET active=1 WHERE id=?").run(id);
+  db.prepare(`UPDATE categories SET active=1 WHERE id=? AND ${scope.sql}`).run(id, ...scope.params);
   audit(req.user?.id, "category.restore", "category", String(id), { name: category.name });
   res.json({ id, name: category.name, active: 1 });
 });
@@ -3400,12 +3806,20 @@ app.post("/api/categories/:id/restore", requireUser, requirePermission("manage_c
 app.delete("/api/categories/:id", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador de la categoría no es válido." });
-  const category = db.prepare("SELECT id,name FROM categories WHERE id=?").get(id) as { id: number; name: string } | undefined;
+  const scope = tenantDataScope(req.user!, "c");
+  const storeScope = tenantDataScope(req.user!, "s");
+  const category = db.prepare(`SELECT c.id,c.name FROM categories c WHERE c.id=? AND ${scope.sql}`)
+    .get(id, ...scope.params) as { id: number; name: string } | undefined;
   if (!category) return res.status(404).json({ error: "No se encontró la categoría." });
-  const product = db.prepare("SELECT id FROM products WHERE category_id=? LIMIT 1").get(id);
-  const printer = db.prepare("SELECT id FROM kitchen_printers WHERE category_id=? LIMIT 1").get(id);
+  const product = db.prepare(`SELECT id FROM products p WHERE category_id=? AND ${tenantDataScope(req.user!, "p").sql} LIMIT 1`)
+    .get(id, ...tenantDataScope(req.user!, "p").params);
+  const printer = db.prepare(`
+    SELECT kp.id FROM kitchen_printers kp
+    JOIN stores s ON s.id=kp.store_id
+    WHERE kp.category_id=? AND ${storeScope.sql} LIMIT 1
+  `).get(id, ...storeScope.params);
   if (product || printer) return res.status(409).json({ error: "Antes de eliminarla, quita los artículos y las impresoras de cocina asignados." });
-  db.prepare("DELETE FROM categories WHERE id=?").run(id);
+  db.prepare(`DELETE FROM categories WHERE id=? AND ${scope.sql}`).run(id, ...scope.params);
   audit(req.user?.id, "category.delete", "category", String(id), { name: category.name });
   res.status(204).send();
 });
@@ -3416,7 +3830,7 @@ app.post("/api/products", requireUser, requirePermission("manage_catalog"), (req
     unitCode?: string; packageUnitCode?: string; packageFactor?: number;
     taxIds?: number[];
   };
-  syncProductTaxes(0, body.taxIds);
+  syncProductTaxes(0, body.taxIds, req.user!);
   const name = String(body.name || "").trim();
   const sku = String(body.sku || "").trim();
   const price = Number(body.price);
@@ -3425,7 +3839,7 @@ app.post("/api/products", requireUser, requirePermission("manage_catalog"), (req
   if ((body.color1 !== undefined && !isValidProductColor(body.color1)) || (body.color2 !== undefined && !isValidProductColor(body.color2))) {
     return res.status(400).json({ error: "El color de representación del artículo no es válido." });
   }
-  if (sku && productSkuExists(sku)) return res.status(409).json({ error: "Ya existe un artículo con ese SKU." });
+  if (sku && productSkuExists(sku, undefined, req.user!)) return res.status(409).json({ error: "Ya existe un artículo con ese SKU." });
   const unitCode = body.unitCode ?? "piece";
   const packageUnitCode = body.packageUnitCode ?? "";
   const packageFactor = Number(body.packageFactor ?? 0);
@@ -3437,17 +3851,19 @@ app.post("/api/products", requireUser, requirePermission("manage_catalog"), (req
     return res.status(400).json({ error: "Las existencias deben ser válidas para la unidad seleccionada y tener como máximo cinco decimales." });
   }
   let categoryId: number | null = null;
+  const categoryScope = tenantDataScope(req.user!, "c");
   if (body.category) {
-    const category = db.prepare("SELECT id FROM categories WHERE name=? AND active=1").get(body.category) as { id: number } | undefined;
+    const category = db.prepare(`SELECT c.id FROM categories c WHERE name=? AND active=1 AND ${categoryScope.sql}`)
+      .get(body.category, ...categoryScope.params) as { id: number } | undefined;
     if (!category) return res.status(400).json({ error: "La categoría seleccionada no existe o está retirada." });
     categoryId = category.id;
   }
   const result = db.prepare(`
-    INSERT INTO products(name,sku,price,category_id,color1,color2,stock,unit_code,package_unit_code,package_factor,created_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+    INSERT INTO products(name,sku,price,category_id,color1,color2,stock,unit_code,package_unit_code,package_factor,created_at,account_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(name, sku, roundMoney(price), categoryId, body.color1 || "#d9e4cf", body.color2 || "#91a783",
-    stock, unitCode, packageUnitCode, packageFactor, new Date().toISOString());
-  syncProductTaxes(Number(result.lastInsertRowid), body.taxIds);
+    stock, unitCode, packageUnitCode, packageFactor, new Date().toISOString(), req.user!.tenantAccountId ?? null);
+  syncProductTaxes(Number(result.lastInsertRowid), body.taxIds, req.user!);
   setProductStock(Number(result.lastInsertRowid), req.user!.storeId, stock);
   audit(req.user?.id, "product.create", "product", String(result.lastInsertRowid), { name, price, category: body.category });
   res.status(201).json(db.prepare(`
@@ -3461,11 +3877,12 @@ app.post("/api/products", requireUser, requirePermission("manage_catalog"), (req
 
 app.put("/api/products/:id", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = param(req);
+  const productScope = tenantDataScope(req.user!, "p");
   const product = db.prepare(`
-    SELECT id,name,price,active,unit_code AS unitCode,package_unit_code AS packageUnitCode,
-           package_factor AS packageFactor
-    FROM products WHERE id=?
-  `).get(id) as
+    SELECT p.id,p.name,p.price,p.active,p.unit_code AS unitCode,p.package_unit_code AS packageUnitCode,
+           p.package_factor AS packageFactor
+    FROM products p WHERE p.id=? AND ${productScope.sql}
+  `).get(id, ...productScope.params) as
     | { id: number; name: string; price: number; active: number } & ProductUnitConfig
     | undefined;
   if (!product) return res.status(404).json({ error: "No se encontró el artículo." });
@@ -3504,18 +3921,19 @@ app.put("/api/products/:id", requireUser, requirePermission("manage_catalog"), (
   if (body.name !== undefined) {
     const name = String(body.name).trim();
     if (name.length < 2 || name.length > 80) return res.status(400).json({ error: "El nombre del artículo debe tener entre 2 y 80 caracteres." });
-    db.prepare("UPDATE products SET name=? WHERE id=?").run(name, id);
+    db.prepare(`UPDATE products SET name=? WHERE id=? AND ${productScope.sql}`).run(name, id, ...productScope.params);
   }
   if (body.sku !== undefined) {
     const sku = String(body.sku || "").trim();
     if (sku.length > 80) return res.status(400).json({ error: "El SKU no debe superar 80 caracteres." });
-    if (sku && productSkuExists(sku, product.id)) return res.status(409).json({ error: "Ya existe otro artículo con ese SKU." });
-    db.prepare("UPDATE products SET sku=? WHERE id=?").run(sku, id);
+    if (sku && productSkuExists(sku, product.id, req.user!)) return res.status(409).json({ error: "Ya existe otro artículo con ese SKU." });
+    db.prepare(`UPDATE products SET sku=? WHERE id=? AND ${productScope.sql}`).run(sku, id, ...productScope.params);
   }
   if (body.price !== undefined) {
     const price = Number(body.price);
     if (!Number.isFinite(price) || price < 0 || price > 100000000) return res.status(400).json({ error: "El precio debe ser un monto igual o mayor que cero." });
-    db.prepare("UPDATE products SET price=? WHERE id=?").run(roundMoney(price), id);
+    db.prepare(`UPDATE products SET price=? WHERE id=? AND ${productScope.sql}`)
+      .run(roundMoney(price), id, ...productScope.params);
   }
   if (body.stock !== undefined) {
     const stock = Number(body.stock);
@@ -3535,23 +3953,27 @@ app.put("/api/products/:id", requireUser, requirePermission("manage_catalog"), (
   }
   if (body.category !== undefined) {
     const category = body.category
-      ? db.prepare("SELECT id FROM categories WHERE name=? AND active=1").get(body.category) as { id: number } | undefined
+      ? db.prepare(`SELECT c.id FROM categories c WHERE name=? AND active=1 AND ${tenantDataScope(req.user!, "c").sql}`)
+        .get(body.category, ...tenantDataScope(req.user!, "c").params) as { id: number } | undefined
       : undefined;
     if (body.category && !category) return res.status(400).json({ error: "La categoría seleccionada no existe o está retirada." });
-    db.prepare("UPDATE products SET category_id=? WHERE id=?").run(category?.id ?? null, id);
+    db.prepare(`UPDATE products SET category_id=? WHERE id=? AND ${productScope.sql}`)
+      .run(category?.id ?? null, id, ...productScope.params);
   }
   if (body.color1 !== undefined) {
-    db.prepare("UPDATE products SET color1=? WHERE id=?").run(body.color1, id);
+    db.prepare(`UPDATE products SET color1=? WHERE id=? AND ${productScope.sql}`)
+      .run(body.color1, id, ...productScope.params);
   }
   if (body.color2 !== undefined) {
-    db.prepare("UPDATE products SET color2=? WHERE id=?").run(body.color2, id);
+    db.prepare(`UPDATE products SET color2=? WHERE id=? AND ${productScope.sql}`)
+      .run(body.color2, id, ...productScope.params);
   }
   if (body.unitCode !== undefined || body.packageUnitCode !== undefined || body.packageFactor !== undefined) {
     db.prepare(`
-      UPDATE products SET unit_code=?,package_unit_code=?,package_factor=? WHERE id=?
-    `).run(unitCode, packageUnitCode, packageFactor, id);
+      UPDATE products SET unit_code=?,package_unit_code=?,package_factor=? WHERE id=? AND ${productScope.sql}
+    `).run(unitCode, packageUnitCode, packageFactor, id, ...productScope.params);
   }
-  syncProductTaxes(Number(id), body.taxIds);
+  syncProductTaxes(Number(id), body.taxIds, req.user!);
   audit(req.user?.id, "product.update", "product", id, body);
   res.json(db.prepare(`
     SELECT p.id,p.name,p.sku,p.price,p.variable_price AS variablePrice,
@@ -3587,7 +4009,7 @@ app.post(
       return;
     }
 
-    const plan = buildInventoryImportPlan(req.body, req.get("x-inventory-import-mapping"));
+    const plan = buildInventoryImportPlan(req.body, req.get("x-inventory-import-mapping"), req.user!);
     res.json({
       headers: plan.headers,
       mapping: plan.mapping,
@@ -3595,7 +4017,7 @@ app.post(
       rows: plan.rows.map(({ recordNumber, name, sku, quantity, productId, action, error }) => ({
         recordNumber, name, sku, quantity, productId, action, error
       })),
-      previewFingerprint: inventoryImportFingerprint(req.body, mapping, req.user!.storeId)
+      previewFingerprint: inventoryImportFingerprint(req.body, mapping, req.user!.storeId, req.user!)
     });
   }
 );
@@ -3631,14 +4053,14 @@ app.post(
     db.exec("BEGIN IMMEDIATE");
     let committed = false;
     try {
-      const currentFingerprint = inventoryImportFingerprint(req.body, mapping, req.user!.storeId);
+      const currentFingerprint = inventoryImportFingerprint(req.body, mapping, req.user!.storeId, req.user!);
       if (currentFingerprint !== req.get("x-inventory-import-preview")) {
         db.exec("ROLLBACK");
         res.status(409).json({ error: "El catálogo o las existencias cambiaron desde la vista previa. Genera una nueva vista previa." });
         return;
       }
 
-      const plan = buildInventoryImportPlan(req.body, mappingHeader);
+      const plan = buildInventoryImportPlan(req.body, mappingHeader, req.user!);
       if (plan.summary.errors > 0) {
         db.exec("ROLLBACK");
         res.status(422).json({
@@ -3656,13 +4078,14 @@ app.post(
           throw new Error("La validación de la importación cambió inesperadamente.");
         }
         if (row.action === "create") {
-          if (row.sku && productSkuExists(row.sku)) {
+          if (row.sku && productSkuExists(row.sku, undefined, req.user!)) {
             throw new Error("El SKU ya fue asignado a otro artículo durante la importación.");
           }
           const result = db.prepare(`
-            INSERT INTO products(name,sku,price,category_id,color1,color2,stock,created_at)
-            VALUES(?,?,?,?,?,?,?,?)
-          `).run(row.name, row.sku, row.price, row.categoryId, "#d9e4cf", "#91a783", row.quantity, now);
+            INSERT INTO products(name,sku,price,category_id,color1,color2,stock,created_at,account_id)
+            VALUES(?,?,?,?,?,?,?,?,?)
+          `).run(row.name, row.sku, row.price, row.categoryId, "#d9e4cf", "#91a783", row.quantity, now,
+            req.user!.tenantAccountId ?? null);
           const productId = Number(result.lastInsertRowid);
           setProductStock(productId, req.user!.storeId, row.quantity);
           if (row.quantity > 0) {
@@ -3675,15 +4098,18 @@ app.post(
           continue;
         }
 
-        const product = db.prepare("SELECT id,sku FROM products WHERE id=? AND active=1").get(row.productId) as
+        const productScope = tenantDataScope(req.user!, "p");
+        const product = db.prepare(`SELECT p.id,p.sku FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+          .get(row.productId, ...productScope.params) as
           | { id: number; sku: string }
           | undefined;
         if (!product) throw new Error("Un artículo dejó de estar disponible durante la importación.");
-        if (row.sku && !product.sku && productSkuExists(row.sku, product.id)) {
+        if (row.sku && !product.sku && productSkuExists(row.sku, product.id, req.user!)) {
           throw new Error("El SKU ya fue asignado a otro artículo durante la importación.");
         }
         if (row.sku && !product.sku) {
-          db.prepare("UPDATE products SET sku=? WHERE id=?").run(row.sku, product.id);
+          db.prepare(`UPDATE products SET sku=? WHERE id=? AND ${productScope.sql}`)
+            .run(row.sku, product.id, ...productScope.params);
         }
         const previousStock = getProductStock(product.id, req.user!.storeId);
         setProductStock(product.id, req.user!.storeId, row.quantity);
@@ -3721,21 +4147,25 @@ app.post(
 
 app.delete("/api/products/:id", requireUser, requirePermission("manage_catalog"), (req: AuthRequest, res) => {
   const id = param(req);
-  const product = db.prepare("SELECT id FROM products WHERE id=?").get(id);
+  const productScope = tenantDataScope(req.user!, "p");
+  const product = db.prepare(`SELECT p.id FROM products p WHERE p.id=? AND ${productScope.sql}`)
+    .get(id, ...productScope.params);
   if (!product) return res.status(404).json({ error: "No se encontró el artículo." });
-  db.prepare("UPDATE products SET active=0 WHERE id=?").run(id);
+  db.prepare(`UPDATE products SET active=0 WHERE id=? AND ${productScope.sql}`).run(id, ...productScope.params);
   audit(req.user?.id, "product.delete", "product", id);
   res.status(204).send();
 });
 
 app.post("/api/inventory/:id/adjust", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
   const id = param(req);
-  const product = db.prepare("SELECT id,name,unit_code AS unitCode FROM products WHERE id=?").get(id) as
+  const productScope = tenantDataScope(req.user!, "p");
+  const product = db.prepare(`SELECT p.id,p.name,p.unit_code AS unitCode FROM products p WHERE p.id=? AND ${productScope.sql}`)
+    .get(id, ...productScope.params) as
     | { id: number; name: string; unitCode: string }
     | undefined;
   if (!product) return res.status(404).json({ error: "No se encontró el artículo." });
   const inputQuantity = Number(req.body?.quantity);
-  const quantity = convertProductQuantity(product.id, inputQuantity, req.body?.unitCode);
+  const quantity = convertProductQuantity(product.id, inputQuantity, req.body?.unitCode, req.user!);
   const reason = String(req.body?.reason || "Manual adjustment");
   if (quantity === null || quantity === 0 || Math.abs(quantity) > 1000000000) {
     return res.status(400).json({ error: `La cantidad debe ser válida para ${product.unitCode} y tener como máximo cinco decimales.` });
@@ -3820,6 +4250,7 @@ app.post("/api/inventory/counts/:id/cancel", requireUser, requirePermission("man
 
 app.post("/api/inventory/counts", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
   const storeId = req.user!.storeId;
+  const productScope = tenantDataScope(req.user!, "p");
   const validation = validateInventoryCountStart(req.body);
   if (!validation.ok) return res.status(400).json({ error: validation.error });
   const { countType, notes, productIds } = validation.value;
@@ -3833,8 +4264,9 @@ app.post("/api/inventory/counts", requireUser, requirePermission("manage_invento
     if (countType === "partial") {
       const placeholders = productIds.map(() => "?").join(",");
       const allowedProducts = db.prepare(`
-        SELECT id FROM products WHERE active=1 AND track_stock=1 AND id IN (${placeholders})
-      `).all(...productIds) as Array<{ id:number }>;
+        SELECT p.id FROM products p WHERE p.active=1 AND p.track_stock=1 AND p.id IN (${placeholders})
+          AND ${productScope.sql}
+      `).all(...productIds, ...productScope.params) as Array<{ id:number }>;
       if (allowedProducts.length !== productIds.length) {
         throw Object.assign(new Error("La selección incluye artículos inactivos o sin seguimiento de stock."), { status: 400 });
       }
@@ -3848,11 +4280,11 @@ app.post("/api/inventory/counts", requireUser, requirePermission("manage_invento
              COALESCE(ss.quantity,0) AS expectedQuantity
       FROM products p
       LEFT JOIN store_stock ss ON ss.product_id=p.id AND ss.store_id=?
-      WHERE p.active=1 AND p.track_stock=1 ${productFilter} AND NOT EXISTS(
+      WHERE p.active=1 AND p.track_stock=1 ${productFilter} AND ${productScope.sql} AND NOT EXISTS(
         SELECT 1 FROM product_variants v WHERE v.product_id=p.id AND v.active=1
       )
       ORDER BY p.name,p.id
-    `).all(storeId, ...selectionParams) as Array<{
+    `).all(storeId, ...selectionParams, ...productScope.params) as Array<{
       productId:number; productName:string; sku:string; unitCode:string; expectedQuantity:number;
     }>;
     const variantsToCount = db.prepare(`
@@ -3863,9 +4295,9 @@ app.post("/api/inventory/counts", requireUser, requirePermission("manage_invento
       FROM product_variants v
       JOIN products p ON p.id=v.product_id AND p.active=1
       LEFT JOIN variant_stock vs ON vs.variant_id=v.id AND vs.store_id=?
-      WHERE v.active=1 AND p.track_stock=1 ${productFilter}
+      WHERE v.active=1 AND p.track_stock=1 ${productFilter} AND ${productScope.sql}
       ORDER BY p.name,v.name,v.id
-    `).all(storeId, ...selectionParams) as Array<{
+    `).all(storeId, ...selectionParams, ...productScope.params) as Array<{
       productId:number; productName:string; sku:string; unitCode:string;
       variantId:number; variantName:string; expectedQuantity:number;
     }>;
@@ -4054,6 +4486,7 @@ app.get("/api/inventory/receipts", requireUser, requirePermission("manage_invent
 });
 
 app.post("/api/inventory/receive", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
+  const productScope = tenantDataScope(req.user!, "p");
   const productId = Number(req.body?.productId);
   const inputQuantity = Number(req.body?.quantity);
   const inputUnitCode = typeof req.body?.unitCode === "string" ? req.body.unitCode : undefined;
@@ -4074,11 +4507,12 @@ app.post("/api/inventory/receive", requireUser, requirePermission("manage_invent
     return res.status(400).json({ error: "El proveedor y la referencia no deben superar los 120 caracteres." });
   }
 
-  const product = db.prepare("SELECT id,name,unit_code AS unitCode FROM products WHERE id=? AND active=1").get(productId) as
+  const product = db.prepare(`SELECT p.id,p.name,p.unit_code AS unitCode FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+    .get(productId, ...productScope.params) as
     | { id: number; name: string; unitCode: string }
     | undefined;
   if (!product) return res.status(404).json({ error: "No se encontró un artículo activo." });
-  const quantity = convertProductQuantity(product.id, inputQuantity, inputUnitCode);
+  const quantity = convertProductQuantity(product.id, inputQuantity, inputUnitCode, req.user!);
   const normalizedUnitCost = inputUnitCost === null || quantity === null || quantity === 0
     ? inputUnitCost
     : roundMoney(inputUnitCost * inputQuantity / quantity);
@@ -4100,7 +4534,7 @@ app.post("/api/inventory/receive", requireUser, requirePermission("manage_invent
         product_id,store_id,quantity,unit_cost,currency,supplier,reference,user_id,created_at,unit_code,stock_after
       ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
     `).run(
-      product.id, req.user!.storeId, quantity, normalizedUnitCost, systemCurrency(), supplier, reference,
+      product.id, req.user!.storeId, quantity, normalizedUnitCost, systemCurrency(req.user!.tenantAccountId), supplier, reference,
       req.user?.id ?? null, createdAt, product.unitCode, nextStock
     );
     setProductStock(product.id, req.user!.storeId, nextStock);
@@ -4129,7 +4563,7 @@ app.post("/api/inventory/receive", requireUser, requirePermission("manage_invent
       unitCode: product.unitCode,
       stock: nextStock,
       unitCost: normalizedUnitCost,
-      currency: systemCurrency(),
+      currency: systemCurrency(req.user!.tenantAccountId),
       supplier,
       reference,
       createdAt
@@ -4475,6 +4909,7 @@ app.get("/api/inventory/adjustments", requireUser, requirePermission("manage_inv
 });
 
 app.post("/api/inventory/adjustments", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
+  const productScope = tenantDataScope(req.user!, "p");
   const reason = req.body?.reason;
   if (!isStockAdjustmentReason(reason)) {
     return res.status(400).json({ error: "Selecciona un motivo válido para el ajuste." });
@@ -4510,14 +4945,14 @@ app.post("/api/inventory/adjustments", requireUser, requirePermission("manage_in
     }
     seenProducts.add(productId);
     const product = db.prepare(`
-      SELECT id,name,unit_code AS unitCode FROM products WHERE id=? AND active=1
-    `).get(productId) as { id:number; name:string; unitCode:string } | undefined;
+      SELECT p.id,p.name,p.unit_code AS unitCode FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}
+    `).get(productId, ...productScope.params) as { id:number; name:string; unitCode:string } | undefined;
     if (!product) return res.status(404).json({ error: "Uno de los artículos ya no está disponible." });
     if (rawLine?.unitCode !== undefined && (typeof rawLine.unitCode !== "string" || !rawLine.unitCode.trim())) {
       return res.status(400).json({ error: `La unidad de ${product.name} no es válida.` });
     }
     const inputUnitCode = rawLine?.unitCode === undefined ? product.unitCode : rawLine.unitCode;
-    const convertedQuantity = convertProductQuantity(product.id, enteredQuantity, inputUnitCode);
+    const convertedQuantity = convertProductQuantity(product.id, enteredQuantity, inputUnitCode, req.user!);
     if (convertedQuantity === null) {
       return res.status(400).json({ error: `La cantidad de ${product.name} no es válida para su unidad.` });
     }
@@ -4574,16 +5009,18 @@ app.get("/api/inventory/valuation", requireUser, requirePermission("manage_inven
 });
 
 const customerProfileSelect = `
-  SELECT id,name,phone,email,customer_code AS customerCode,address,city,state,
-         postal_code AS postalCode,country,note,points
-  FROM customers
+  SELECT c.id,c.name,c.phone,c.email,c.customer_code AS customerCode,c.address,c.city,c.state,
+         c.postal_code AS postalCode,c.country,c.note,c.points
+  FROM customers c
 `;
 
-app.get("/api/customers", requireUser, requirePermission("manage_customers"), (_req, res) => {
-  res.json(db.prepare(`${customerProfileSelect} WHERE active=1 ORDER BY name`).all());
+app.get("/api/customers", requireUser, requirePermission("manage_customers"), (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "c");
+  res.json(db.prepare(`${customerProfileSelect} WHERE c.active=1 AND ${scope.sql} ORDER BY c.name`).all(...scope.params));
 });
 
 app.post("/api/customers/import", requireUser, requirePermission("import_customers"), (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "c");
   let rows: ReturnType<typeof validateCustomerImportRows>;
   try {
     rows = validateCustomerImportRows(req.body?.customers);
@@ -4595,8 +5032,8 @@ app.post("/api/customers/import", requireUser, requirePermission("import_custome
   db.exec("BEGIN IMMEDIATE");
   const insertedIds: number[] = [];
   try {
-    const existing = db.prepare("SELECT phone,email,customer_code AS customerCode FROM customers WHERE active=1")
-      .all() as Array<{ phone: string; email: string; customerCode: string }>;
+    const existing = db.prepare(`SELECT c.phone,c.email,c.customer_code AS customerCode FROM customers c WHERE c.active=1 AND ${scope.sql}`)
+      .all(...scope.params) as Array<{ phone: string; email: string; customerCode: string }>;
     const existingPhones = new Set(existing.map((customer) => customer.phone.trim().toLocaleLowerCase()).filter(Boolean));
     const existingEmails = new Set(existing.map((customer) => customer.email.trim().toLocaleLowerCase()).filter(Boolean));
     const existingCodes = new Set(existing.map((customer) => customer.customerCode.trim().toLocaleLowerCase()).filter(Boolean));
@@ -4613,13 +5050,13 @@ app.post("/api/customers/import", requireUser, requirePermission("import_custome
       }
     }
     const insertCustomer = db.prepare(`
-      INSERT INTO customers(name,phone,email,customer_code,address,city,state,postal_code,country,note)
-      VALUES(?,?,?,?,?,?,?,?,?,?)
+      INSERT INTO customers(name,phone,email,customer_code,address,city,state,postal_code,country,note,account_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)
     `);
     for (const row of rows) {
       const result = insertCustomer.run(
         row.name, row.phone, row.email, row.customerCode, row.address, row.city,
-        row.state, row.postalCode, row.country, row.note
+        row.state, row.postalCode, row.country, row.note, req.user!.tenantAccountId ?? null
       );
       insertedIds.push(Number(result.lastInsertRowid));
     }
@@ -4631,13 +5068,14 @@ app.post("/api/customers/import", requireUser, requirePermission("import_custome
   audit(req.user?.id, "customer.import", "customer", "batch", { count: insertedIds.length });
   const importedCustomers = db.prepare(`
     ${customerProfileSelect}
-    WHERE id IN (${insertedIds.map(() => "?").join(",")})
+    WHERE c.id IN (${insertedIds.map(() => "?").join(",")})
     ORDER BY name
   `).all(...insertedIds);
   res.status(201).json({ imported: insertedIds.length, customers: importedCustomers });
 });
 
 app.post("/api/customers", requireUser, requirePermission("manage_customers"), (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "c");
   let customer: ReturnType<typeof validateCustomerProfile>;
   try {
     customer = validateCustomerProfile(req.body);
@@ -4645,36 +5083,39 @@ app.post("/api/customers", requireUser, requirePermission("manage_customers"), (
     return res.status(400).json({ error: error instanceof Error ? error.message : "Los datos del cliente no son válidos." });
   }
   const duplicate = db.prepare(`
-    SELECT id FROM customers WHERE active=1 AND (
+    SELECT c.id FROM customers c WHERE c.active=1 AND ${scope.sql} AND (
       (?<>'' AND phone=? COLLATE NOCASE) OR
       (?<>'' AND email=? COLLATE NOCASE) OR
       (?<>'' AND customer_code=? COLLATE NOCASE)
     )
   `).get(
+    ...scope.params,
     customer.phone, customer.phone, customer.email, customer.email,
     customer.customerCode, customer.customerCode
   );
   if (duplicate) return res.status(409).json({ error: "Ya existe un cliente con el mismo teléfono, correo o código." });
   const result = db.prepare(`
-    INSERT INTO customers(name,phone,email,customer_code,address,city,state,postal_code,country,note)
-    VALUES(?,?,?,?,?,?,?,?,?,?)
+    INSERT INTO customers(name,phone,email,customer_code,address,city,state,postal_code,country,note,account_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)
   `).run(
     customer.name, customer.phone, customer.email, customer.customerCode, customer.address,
-    customer.city, customer.state, customer.postalCode, customer.country, customer.note
+    customer.city, customer.state, customer.postalCode, customer.country, customer.note,
+    req.user!.tenantAccountId ?? null
   );
   audit(req.user?.id, "customer.create", "customer", String(result.lastInsertRowid), {
     name: customer.name, phone: customer.phone, email: customer.email
   });
-  res.status(201).json(db.prepare(`${customerProfileSelect} WHERE id=?`).get(result.lastInsertRowid));
+  res.status(201).json(db.prepare(`${customerProfileSelect} WHERE c.id=?`).get(result.lastInsertRowid));
 });
 
 app.put("/api/customers/:id", requireUser, requirePermission("manage_customers"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del cliente no es válido." });
+  const scope = tenantDataScope(req.user!, "c");
   const current = db.prepare(`
-    SELECT id,customer_code AS customerCode,address,city,state,postal_code AS postalCode,country,note
-    FROM customers WHERE id=? AND active=1
-  `).get(id) as {
+    SELECT c.id,c.customer_code AS customerCode,c.address,c.city,c.state,c.postal_code AS postalCode,c.country,c.note
+    FROM customers c WHERE c.id=? AND c.active=1 AND ${scope.sql}
+  `).get(id, ...scope.params) as {
     id: number; customerCode: string; address: string; city: string; state: string;
     postalCode: string; country: string; note: string;
   } | undefined;
@@ -4698,65 +5139,65 @@ app.put("/api/customers/:id", requireUser, requirePermission("manage_customers")
     return res.status(400).json({ error: error instanceof Error ? error.message : "Los datos del cliente no son válidos." });
   }
   const duplicate = db.prepare(`
-    SELECT id FROM customers WHERE active=1 AND id<>? AND (
+    SELECT c.id FROM customers c WHERE c.active=1 AND c.id<>? AND ${scope.sql} AND (
       (?<>'' AND phone=? COLLATE NOCASE) OR
       (?<>'' AND email=? COLLATE NOCASE) OR
       (?<>'' AND customer_code=? COLLATE NOCASE)
     )
   `).get(
-    id, customer.phone, customer.phone, customer.email, customer.email,
+    id, ...scope.params, customer.phone, customer.phone, customer.email, customer.email,
     customer.customerCode, customer.customerCode
   );
   if (duplicate) return res.status(409).json({ error: "Ya existe un cliente con el mismo teléfono, correo o código." });
   db.prepare(`
     UPDATE customers
     SET name=?,phone=?,email=?,customer_code=?,address=?,city=?,state=?,postal_code=?,country=?,note=?
-    WHERE id=?
+    WHERE id=? AND ${scope.sql}
   `).run(
     customer.name, customer.phone, customer.email, customer.customerCode, customer.address,
-    customer.city, customer.state, customer.postalCode, customer.country, customer.note, id
+    customer.city, customer.state, customer.postalCode, customer.country, customer.note, id, ...scope.params
   );
   audit(req.user?.id, "customer.update", "customer", String(id), {
     name: customer.name, phone: customer.phone, email: customer.email
   });
-  res.json(db.prepare(`${customerProfileSelect} WHERE id=?`).get(id));
+  res.json(db.prepare(`${customerProfileSelect} WHERE c.id=?`).get(id));
 });
 
 app.delete("/api/customers/:id", requireUser, requirePermission("delete_customers"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del cliente no es válido." });
-  const customer = db.prepare("SELECT id,name FROM customers WHERE id=? AND active=1").get(id) as { id: number; name: string } | undefined;
+  const scope = tenantDataScope(req.user!, "c");
+  const customer = db.prepare(`SELECT c.id,c.name FROM customers c WHERE c.id=? AND c.active=1 AND ${scope.sql}`)
+    .get(id, ...scope.params) as { id: number; name: string } | undefined;
   if (!customer) return res.status(404).json({ error: "No se encontró el cliente." });
-  db.prepare("UPDATE customers SET active=0 WHERE id=?").run(id);
+  db.prepare(`UPDATE customers SET active=0 WHERE id=? AND ${scope.sql}`).run(id, ...scope.params);
   audit(req.user?.id, "customer.delete", "customer", String(id), { name: customer.name });
   res.status(204).send();
 });
 
-app.get("/api/loyalty/config", requireUser, requirePermission("manage_customers"), (_req, res) => {
-  res.json(db.prepare("SELECT * FROM loyalty_config WHERE id=1").get());
+app.get("/api/loyalty/config", requireUser, requirePermission("manage_customers"), (req: AuthRequest, res) => {
+  res.json(getLoyaltyConfig(req.user!.tenantAccountId));
 });
 
-app.put("/api/loyalty/config", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/loyalty/config", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const config = parseLoyaltyConfigInput(req.body);
   if (!config) {
     return res.status(400).json({ error: "Los valores del programa de lealtad no son válidos." });
   }
   const updatedAt = new Date().toISOString();
-  db.prepare(`
-    UPDATE loyalty_config
-    SET enabled=?,earn_amount=?,earn_points=?,redeem_points=?,redeem_amount=?,updated_at=?
-    WHERE id=1
-  `).run(config.enabled ? 1 : 0, config.earnAmount, config.earnPoints, config.redeemPoints, config.redeemAmount, updatedAt);
+  saveLoyaltyConfig(req.user!.tenantAccountId, config, updatedAt);
   audit(req.user?.id, "loyalty.update", "loyalty", "1", {
     ...config
   });
-  res.json(db.prepare("SELECT * FROM loyalty_config WHERE id=1").get());
+  res.json(getLoyaltyConfig(req.user!.tenantAccountId));
 });
 
 app.get("/api/customers/:id/loyalty", requireUser, requirePermission("manage_customers"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del cliente no es válido." });
-  const customer = db.prepare("SELECT id,name,points FROM customers WHERE id=? AND active=1").get(id);
+  const scope = tenantDataScope(req.user!, "c");
+  const customer = db.prepare(`SELECT c.id,c.name,c.points FROM customers c WHERE c.id=? AND c.active=1 AND ${scope.sql}`)
+    .get(id, ...scope.params);
   if (!customer) return res.status(404).json({ error: "No se encontró el cliente." });
   const movements = db.prepare(`
     SELECT id,movement_type AS movementType,sale_id AS saleId,points,balance_after AS balanceAfter,
@@ -4768,41 +5209,75 @@ app.get("/api/customers/:id/loyalty", requireUser, requirePermission("manage_cus
 
 app.get("/api/stores", requireUser, (req:AuthRequest, res) => res.json(req.user!.stores));
 
-app.post("/api/stores", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.post("/api/stores", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const name = String(req.body?.name || "").trim();
   const address = String(req.body?.address || "").trim();
+  const accountId = req.user!.tenantAccountId ?? null;
   if (name.length < 2 || name.length > 80) return res.status(400).json({ error: "El nombre de la sucursal debe tener entre 2 y 80 caracteres." });
   if (address.length > 200) return res.status(400).json({ error: "El domicilio no debe superar los 200 caracteres." });
-  const duplicate = db.prepare("SELECT id FROM stores WHERE active=1 AND name=? COLLATE NOCASE").get(name);
+  const storeLimit = saasPlanLimit(req.user!.tenantAccountId, "stores") ??
+    saasPlanLimit(req.user!.tenantAccountId, "branches");
+  if (accountId !== null && storeLimit !== null) {
+    const storeCount = db.prepare(`
+      SELECT COUNT(*) AS count
+      FROM saas_account_stores account_store
+      JOIN stores s ON s.id=account_store.store_id
+      WHERE account_store.account_id=? AND s.active=1
+    `).get(accountId) as { count: number };
+    if (storeCount.count >= storeLimit) {
+      return res.status(409).json({
+        code: "SAAS_LIMIT_REACHED",
+        error: `El plan permite hasta ${storeLimit} sucursal(es) activas.`
+      });
+    }
+  }
+  const duplicate = db.prepare("SELECT id FROM stores WHERE active=1 AND name=? COLLATE NOCASE AND account_id IS ?")
+    .get(name, accountId);
   if (duplicate) return res.status(409).json({ error: "Ya existe una sucursal con ese nombre." });
-  const result = db.prepare("INSERT INTO stores(name,address) VALUES(?,?)").run(name, address);
+  const result = db.prepare("INSERT INTO stores(name,address,account_id) VALUES(?,?,?)").run(name, address, accountId);
   const storeId = Number(result.lastInsertRowid);
-  db.prepare("INSERT INTO store_stock(product_id,store_id,quantity) SELECT id,?,0 FROM products").run(storeId);
-  db.prepare("INSERT INTO variant_stock(variant_id,store_id,quantity) SELECT id,?,0 FROM product_variants").run(storeId);
+  if (accountId !== null) {
+    db.prepare("INSERT INTO saas_account_stores(account_id,store_id,created_at) VALUES(?,?,?)")
+      .run(accountId, storeId, new Date().toISOString());
+  }
+  const productScope = tenantDataScope(req.user!, "p");
+  db.prepare(`INSERT INTO store_stock(product_id,store_id,quantity) SELECT p.id,?,0 FROM products p WHERE ${productScope.sql}`)
+    .run(storeId, ...productScope.params);
+  db.prepare(`INSERT INTO variant_stock(variant_id,store_id,quantity)
+    SELECT v.id,?,0 FROM product_variants v JOIN products p ON p.id=v.product_id WHERE ${productScope.sql}`)
+    .run(storeId, ...productScope.params);
   audit(req.user?.id, "store.create", "store", String(result.lastInsertRowid), { name });
   res.status(201).json(db.prepare("SELECT * FROM stores WHERE id=?").get(result.lastInsertRowid));
 });
 
-app.put("/api/stores/:id", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/stores/:id", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador de la sucursal no es válido." });
-  const current = db.prepare("SELECT id,name,address FROM stores WHERE id=? AND active=1").get(id);
+  if (!storeIsAccessible(req.user!, id)) return res.status(404).json({ error: "No se encontró la sucursal." });
+  const current = db.prepare("SELECT id,name,address,account_id AS accountId FROM stores WHERE id=? AND active=1").get(id) as
+    | { id: number; name: string; address: string; accountId: number | null }
+    | undefined;
   if (!current) return res.status(404).json({ error: "No se encontró la sucursal." });
   const name = String(req.body?.name || "").trim();
   const address = String(req.body?.address || "").trim();
   if (name.length < 2 || name.length > 80) return res.status(400).json({ error: "El nombre de la sucursal debe tener entre 2 y 80 caracteres." });
   if (address.length > 200) return res.status(400).json({ error: "El domicilio no debe superar los 200 caracteres." });
-  const duplicate = db.prepare("SELECT id FROM stores WHERE active=1 AND id<>? AND name=? COLLATE NOCASE").get(id, name);
+  const duplicate = db.prepare(`
+    SELECT id FROM stores WHERE active=1 AND id<>? AND name=? COLLATE NOCASE AND account_id IS ?
+  `).get(id, name, current.accountId);
   if (duplicate) return res.status(409).json({ error: "Ya existe una sucursal con ese nombre." });
   db.prepare("UPDATE stores SET name=?,address=? WHERE id=?").run(name, address, id);
   audit(req.user?.id, "store.update", "store", String(id), { name, address });
   res.json(db.prepare("SELECT * FROM stores WHERE id=?").get(id));
 });
 
-app.delete("/api/stores/:id", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.delete("/api/stores/:id", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador de la sucursal no es válido." });
-  const activeStores = db.prepare("SELECT COUNT(*) AS count FROM stores WHERE active=1").get() as { count: number };
+  if (!storeIsAccessible(req.user!, id)) return res.status(404).json({ error: "No se encontró la sucursal." });
+  const storeScope = tenantDataScope(req.user!, "s");
+  const activeStores = db.prepare(`SELECT COUNT(*) AS count FROM stores s WHERE s.active=1 AND ${storeScope.sql}`)
+    .get(...storeScope.params) as { count: number };
   if (activeStores.count <= 1) return res.status(409).json({ error: "Debe permanecer al menos una sucursal activa." });
   const used = db.prepare("SELECT id FROM sales WHERE store_id=? LIMIT 1").get(id);
   if (used) return res.status(409).json({ error: "La sucursal tiene historial de ventas; archívala en lugar de eliminarla." });
@@ -4813,24 +5288,27 @@ app.delete("/api/stores/:id", requireUser, requireAdmin, (req: AuthRequest, res)
   res.status(204).send();
 });
 
-app.get("/api/suppliers", requireUser, requirePermission("manage_inventory"), (_req, res) => {
-  res.json(db.prepare("SELECT * FROM suppliers WHERE active=1 ORDER BY name").all());
+app.get("/api/suppliers", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "s");
+  res.json(db.prepare(`SELECT s.* FROM suppliers s WHERE s.active=1 AND ${scope.sql} ORDER BY s.name`).all(...scope.params));
 });
 
 app.post("/api/suppliers", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
   const validation = validateSupplierInput(req.body);
   if (!validation.ok) return res.status(400).json({ error: validation.error });
   const { name, contact, phone, email, website, address, addressLine1, addressLine2, city, region, postalCode, country, notes } = validation.value;
-  const duplicate = db.prepare("SELECT id FROM suppliers WHERE active=1 AND name=? COLLATE NOCASE").get(name);
+  const scope = tenantDataScope(req.user!, "s");
+  const duplicate = db.prepare(`SELECT s.id FROM suppliers s WHERE s.active=1 AND s.name=? COLLATE NOCASE AND ${scope.sql}`)
+    .get(name, ...scope.params);
   if (duplicate) return res.status(409).json({ error: "Ya existe un proveedor con ese nombre." });
   const createdAt = new Date().toISOString();
   const result = db.prepare(`
     INSERT INTO suppliers(
       name,contact,phone,email,website,address,address_line_1,address_line_2,
-      city,region,postal_code,country,notes,active,created_at
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      city,region,postal_code,country,notes,active,created_at,account_id
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
   `).run(name, contact, phone, email, website, address, addressLine1, addressLine2,
-    city, region, postalCode, country, notes, 1, createdAt);
+    city, region, postalCode, country, notes, 1, createdAt, req.user!.tenantAccountId ?? null);
   audit(req.user?.id, "supplier.create", "supplier", String(result.lastInsertRowid), {
     name, contact, phone, email, website, address, addressLine1, addressLine2, city, region, postalCode, country, notes
   });
@@ -4840,11 +5318,12 @@ app.post("/api/suppliers", requireUser, requirePermission("manage_inventory"), (
 app.put("/api/suppliers/:id", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del proveedor no es válido." });
+  const scope = tenantDataScope(req.user!, "s");
   const current = db.prepare(`
-    SELECT contact,phone,email,website,address,address_line_1,address_line_2,
-      city,region,postal_code,country,notes
-    FROM suppliers WHERE id=? AND active=1
-  `).get(id) as {
+    SELECT s.contact,s.phone,s.email,s.website,s.address,s.address_line_1,s.address_line_2,
+      s.city,s.region,s.postal_code,s.country,s.notes
+    FROM suppliers s WHERE s.id=? AND s.active=1 AND ${scope.sql}
+  `).get(id, ...scope.params) as {
     contact: string; phone: string; email: string; website: string; address: string;
     address_line_1: string; address_line_2: string; city: string; region: string;
     postal_code: string; country: string; notes: string;
@@ -4868,13 +5347,14 @@ app.put("/api/suppliers/:id", requireUser, requirePermission("manage_inventory")
     notes: current.notes
   });
   const { name, contact, phone, email, website, address, addressLine1, addressLine2, city, region, postalCode, country, notes } = supplier;
-  const duplicate = db.prepare("SELECT id FROM suppliers WHERE active=1 AND id<>? AND name=? COLLATE NOCASE").get(id, name);
+  const duplicate = db.prepare(`SELECT s.id FROM suppliers s WHERE s.active=1 AND s.id<>? AND s.name=? COLLATE NOCASE AND ${scope.sql}`)
+    .get(id, name, ...scope.params);
   if (duplicate) return res.status(409).json({ error: "Ya existe un proveedor con ese nombre." });
   db.prepare(`
     UPDATE suppliers SET name=?,contact=?,phone=?,email=?,website=?,address=?,address_line_1=?,
-      address_line_2=?,city=?,region=?,postal_code=?,country=?,notes=? WHERE id=?
+      address_line_2=?,city=?,region=?,postal_code=?,country=?,notes=? WHERE id=? AND ${scope.sql}
   `).run(name, contact, phone, email, website, address, addressLine1, addressLine2,
-    city, region, postalCode, country, notes, id);
+    city, region, postalCode, country, notes, id, ...scope.params);
   audit(req.user?.id, "supplier.update", "supplier", String(id), {
     name, contact, phone, email, website, address, addressLine1, addressLine2, city, region, postalCode, country, notes
   });
@@ -4884,11 +5364,13 @@ app.put("/api/suppliers/:id", requireUser, requirePermission("manage_inventory")
 app.delete("/api/suppliers/:id", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del proveedor no es válido." });
+  const scope = tenantDataScope(req.user!, "s");
   const used = db.prepare("SELECT id FROM purchase_orders WHERE supplier_id=? LIMIT 1").get(id);
   if (used) return res.status(409).json({ error: "El proveedor tiene órdenes de compra y debe conservarse en el historial." });
-  const supplier = db.prepare("SELECT id,name FROM suppliers WHERE id=? AND active=1").get(id) as { id: number; name: string } | undefined;
+  const supplier = db.prepare(`SELECT s.id,s.name FROM suppliers s WHERE s.id=? AND s.active=1 AND ${scope.sql}`)
+    .get(id, ...scope.params) as { id: number; name: string } | undefined;
   if (!supplier) return res.status(404).json({ error: "No se encontró el proveedor." });
-  db.prepare("UPDATE suppliers SET active=0 WHERE id=?").run(id);
+  db.prepare(`UPDATE suppliers SET active=0 WHERE id=? AND ${scope.sql}`).run(id, ...scope.params);
   audit(req.user?.id, "supplier.archive", "supplier", String(id), { name: supplier.name });
   res.status(204).send();
 });
@@ -4919,13 +5401,16 @@ app.get("/api/purchase-orders", requireUser, requirePermission("manage_inventory
 });
 
 app.post("/api/purchase-orders", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
+  const supplierScope = tenantDataScope(req.user!, "supplier");
+  const productScope = tenantDataScope(req.user!, "p");
   const supplierId = Number(req.body?.supplierId);
   const storeId = req.user!.storeId;
   const reference = typeof req.body?.reference === "string" ? req.body.reference.trim() : "";
   const notes = typeof req.body?.notes === "string" ? req.body.notes.trim() : "";
   const lines = req.body?.lines;
   if (!Number.isSafeInteger(supplierId) || supplierId < 1) return res.status(400).json({ error: "Selecciona un proveedor válido." });
-  if (!db.prepare("SELECT id FROM suppliers WHERE id=? AND active=1").get(supplierId)) return res.status(400).json({ error: "No se encontró el proveedor." });
+  if (!db.prepare(`SELECT supplier.id FROM suppliers supplier WHERE supplier.id=? AND supplier.active=1 AND ${supplierScope.sql}`)
+    .get(supplierId, ...supplierScope.params)) return res.status(400).json({ error: "No se encontró el proveedor." });
   if (reference.length > 80 || notes.length > 1000) return res.status(400).json({ error: "La referencia o las notas superan la longitud permitida." });
   if (!Array.isArray(lines) || lines.length === 0) return res.status(400).json({ error: "Agrega al menos un artículo a la orden de compra." });
 
@@ -4935,7 +5420,7 @@ app.post("/api/purchase-orders", requireUser, requirePermission("manage_inventor
     const order = db.prepare(`
       INSERT INTO purchase_orders(supplier_id,store_id,reference,status,currency,notes,user_id,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?)
-    `).run(supplierId, storeId, reference, "draft", systemCurrency(), notes, req.user?.id ?? null, now, now);
+    `).run(supplierId, storeId, reference, "draft", systemCurrency(req.user!.tenantAccountId), notes, req.user?.id ?? null, now, now);
     const lineInsert = db.prepare(`
       INSERT INTO purchase_order_lines(purchase_order_id,product_id,ordered_quantity,received_quantity,expected_unit_cost)
       VALUES(?,?,?,?,?)
@@ -4946,7 +5431,8 @@ app.post("/api/purchase-orders", requireUser, requirePermission("manage_inventor
       const quantity = Number(entry?.quantity);
       const cost = Number(entry?.unitCost || 0);
       const product = Number.isSafeInteger(productId)
-        ? db.prepare("SELECT id,unit_code AS unitCode FROM products WHERE id=? AND active=1").get(productId) as
+        ? db.prepare(`SELECT p.id,p.unit_code AS unitCode FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+          .get(productId, ...productScope.params) as
           { id: number; unitCode: string } | undefined
         : undefined;
       if (!product) {
@@ -5165,6 +5651,7 @@ app.get("/api/stock-transfers/stock-preview", requireUser, requirePermission("ma
   if (destinationStoreId === req.user!.storeId) {
     return res.status(400).json({ error: "La sucursal de destino debe ser distinta de la sucursal actual." });
   }
+  const productScope = tenantDataScope(req.user!, "p");
   const rows = db.prepare(`
     SELECT p.id,p.name,p.sku,p.unit_code AS unitCode,
       COALESCE(source_stock.quantity,0) AS sourceStock,
@@ -5172,13 +5659,14 @@ app.get("/api/stock-transfers/stock-preview", requireUser, requirePermission("ma
     FROM products p
     LEFT JOIN store_stock source_stock ON source_stock.product_id=p.id AND source_stock.store_id=?
     LEFT JOIN store_stock destination_stock ON destination_stock.product_id=p.id AND destination_stock.store_id=?
-    WHERE p.active=1
+    WHERE p.active=1 AND ${productScope.sql}
     ORDER BY p.name COLLATE NOCASE,p.id
-  `).all(req.user!.storeId, destinationStoreId);
+  `).all(req.user!.storeId, destinationStoreId, ...productScope.params);
   res.json(rows);
 });
 
 app.post("/api/stock-transfers", requireUser, requirePermission("manage_inventory"), (req: AuthRequest, res) => {
+  const productScope = tenantDataScope(req.user!, "p");
   const sourceStoreId = req.user!.storeId;
   const destinationStoreId = Number(req.body?.destinationStoreId);
   const transferDate = typeof req.body?.transferDate === "string" ? req.body.transferDate : "";
@@ -5211,7 +5699,8 @@ app.post("/api/stock-transfers", requireUser, requirePermission("manage_inventor
       const productId = Number(entry?.productId);
       const quantity = Number(entry?.quantity);
       const product = Number.isSafeInteger(productId)
-        ? db.prepare("SELECT id,unit_code AS unitCode FROM products WHERE id=? AND active=1").get(productId) as
+        ? db.prepare(`SELECT p.id,p.unit_code AS unitCode FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+          .get(productId, ...productScope.params) as
           { id: number; unitCode: string } | undefined
         : undefined;
       if (!product) {
@@ -5406,22 +5895,59 @@ app.post("/api/stock-transfers/:id/cancel", requireUser, requirePermission("mana
   }
 });
 
+function employeeTenantScope(user: AuthUser, tableAlias = "u") {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableAlias)) throw new Error("Invalid employee SQL alias.");
+  if (user.isSuperadmin === true || user.isSuperadmin === 1) {
+    return { sql: "1=1", params: [] as number[] };
+  }
+  if (user.tenantAccountId !== undefined) {
+    return {
+      sql: `EXISTS (SELECT 1 FROM saas_account_users membership WHERE membership.user_id=${tableAlias}.id AND membership.account_id=?)`,
+      params: [user.tenantAccountId]
+    };
+  }
+  return {
+    sql: `NOT EXISTS (SELECT 1 FROM saas_account_users membership WHERE membership.user_id=${tableAlias}.id)`,
+    params: [] as number[]
+  };
+}
+
+function accessRoleTenantScope(user: AuthUser) {
+  if (user.isSuperadmin === true || user.isSuperadmin === 1 || user.tenantAccountId === undefined) {
+    return { sql: "1=1", params: [] as number[] };
+  }
+  return {
+    sql: `EXISTS (
+      SELECT 1 FROM saas_account_users role_owner
+      WHERE role_owner.user_id=access_roles.created_by AND role_owner.account_id=?
+    )`,
+    params: [user.tenantAccountId]
+  };
+}
+
 app.get("/api/users", requireUser, requirePermission("manage_employees"), (req: AuthRequest, res) => {
+  const tenantScope = employeeTenantScope(req.user!);
   const rows = db.prepare(`
-    SELECT u.id,u.name,u.username,u.role,u.access_role_id AS accessRoleId,
-      role.name AS accessRoleName,u.active,u.created_at,
+    SELECT u.id,u.name,u.username,u.email,u.email_verified_at AS emailVerifiedAt,u.role,u.access_role_id AS accessRoleId,
+      role.name AS accessRoleName,u.active,u.created_at,u.is_superadmin AS isSuperadmin,
       EXISTS(SELECT 1 FROM cashier_login_pins pin WHERE pin.user_id=u.id) AS loginPinConfigured
     FROM users u
     LEFT JOIN access_roles role ON role.id=u.access_role_id
+    WHERE ${tenantScope.sql}
     ORDER BY u.name
-  `).all() as Array<{
+  `).all(...tenantScope.params) as Array<{
     id: number;
+    email: string;
+    emailVerifiedAt: string | null;
     role: string;
     accessRoleId: string | null;
     accessRoleName: string | null;
     loginPinConfigured: number;
+    isSuperadmin: number;
   }>;
-  const employees = rows.map((user) => ({ ...user, storeIds:getUserStoreIds(user.id) }));
+  const employees = rows
+    .filter((user) => user.isSuperadmin !== 1)
+    .map((user) => ({ ...user, storeIds:getUserStoreIds(user.id) }));
   res.json(filterManageableEmployees(employees, req.user!.role, req.user!.storeId));
 });
 
@@ -5429,7 +5955,11 @@ app.post("/api/users", requireUser, requirePermission("manage_employees"), (req:
   const parsed = validateEmployeeInput(req.body, true);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   const { name, username, role, password, pin, loginPin } = parsed.value;
+  const email = parsed.value.email ?? "";
   const accessRoleId = parsed.value.accessRoleId ?? null;
+  if (req.user!.tenantAccountId !== undefined && role === "admin") {
+    return res.status(403).json({ error: "Los usuarios de una organización no pueden crear administradores globales." });
+  }
   if (req.user!.role !== "admin" &&
     (role !== "cashier" || (parsed.value.storeIds || []).some((storeId) => storeId !== req.user!.storeId))) {
     return res.status(403).json({ error: "Los gerentes solo pueden crear cajeros en su sucursal." });
@@ -5439,7 +5969,11 @@ app.post("/api/users", requireUser, requirePermission("manage_employees"), (req:
       return res.status(403).json({ error: "Solo un administrador puede asignar un rol de acceso personalizado." });
     }
     if (role === "admin") return res.status(400).json({ error: "Los administradores no pueden usar un rol de acceso personalizado." });
-    const accessRole = db.prepare("SELECT base_role FROM access_roles WHERE id=?").get(accessRoleId) as
+    const accessRoleScope = accessRoleTenantScope(req.user!);
+    const accessRole = db.prepare(`
+      SELECT access_roles.base_role FROM access_roles
+      WHERE access_roles.id=? AND ${accessRoleScope.sql}
+    `).get(accessRoleId, ...accessRoleScope.params) as
       | { base_role: ManagedRole }
       | undefined;
     if (!accessRole) return res.status(404).json({ error: "No se encontró el rol de acceso seleccionado." });
@@ -5451,19 +5985,39 @@ app.post("/api/users", requireUser, requirePermission("manage_employees"), (req:
   const storeIds = role === "admin" ? [] : req.user!.role === "admin"
     ? parsed.value.storeIds || []
     : [req.user!.storeId];
+  if (storeIds.some((storeId) => !storeIsAccessible(req.user!, storeId))) {
+    return res.status(403).json({ error: "No puedes asignar empleados a sucursales de otra organización." });
+  }
   if (role !== "admin" && !validAssignedStores(storeIds)) {
     return res.status(400).json({ error: "Asigna al menos una sucursal activa al empleado." });
   }
+  const userLimit = saasPlanLimit(req.user!.tenantAccountId, "users");
+  if (req.user!.tenantAccountId !== undefined && userLimit !== null) {
+    const userCount = db.prepare("SELECT COUNT(*) AS count FROM saas_account_users WHERE account_id=?")
+      .get(req.user!.tenantAccountId) as { count: number };
+    if (userCount.count >= userLimit) {
+      return res.status(409).json({
+        code: "SAAS_LIMIT_REACHED",
+        error: `El plan permite hasta ${userLimit} usuario(s) de organización.`
+      });
+    }
+  }
   const duplicate = db.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE").get(username);
-  if (duplicate) return res.status(409).json({ error: "Ese nombre de usuario ya está en uso." });
+  if (duplicate) return res.status(409).json({ error: "Ese nombre de usuario ya pertenece a otra cuenta. Debe ser único entre todas las organizaciones." });
   db.exec("BEGIN");
   let userId:number;
   try {
     const result = db.prepare(`
-      INSERT INTO users(name,username,password_hash,role,access_role_id,created_at)
-      VALUES(?,?,?,?,?,?)
-    `).run(name, username, hashPassword(password), role, accessRoleId, new Date().toISOString());
+      INSERT INTO users(name,username,email,password_hash,role,access_role_id,created_at)
+      VALUES(?,?,?,?,?,?,?)
+    `).run(name, username, email, hashPassword(password), role, accessRoleId, new Date().toISOString());
     userId = Number(result.lastInsertRowid);
+    if (req.user!.tenantAccountId !== undefined) {
+      db.prepare(`
+        INSERT INTO saas_account_users(account_id,user_id,role,created_at)
+        VALUES(?,?,'member',?)
+      `).run(req.user!.tenantAccountId, userId, new Date().toISOString());
+    }
     const assignStore = db.prepare("INSERT INTO user_stores(user_id,store_id) VALUES(?,?)");
     for (const storeId of storeIds) assignStore.run(userId, storeId);
     if (pin) {
@@ -5508,13 +6062,20 @@ app.post("/api/users/bulk-status", requireUser, requirePermission("manage_employ
 
   try {
     db.exec("BEGIN IMMEDIATE");
-    const rows = db.prepare("SELECT id,name,role,active FROM users ORDER BY id").all() as Array<{
+    const tenantScope = employeeTenantScope(req.user!);
+    const rows = db.prepare(`
+      SELECT u.id,u.name,u.role,u.active,u.is_superadmin
+      FROM users u WHERE ${tenantScope.sql} ORDER BY u.id
+    `).all(...tenantScope.params) as Array<{
       id: number;
       name: string;
       role: string;
       active: number;
+      is_superadmin: number;
     }>;
-    const employees = rows.map((user) => ({ ...user, storeIds: getUserStoreIds(user.id) }));
+    const employees = rows
+      .filter((user) => user.is_superadmin !== 1)
+      .map((user) => ({ ...user, storeIds: getUserStoreIds(user.id) }));
     const plan = planEmployeeStatusChange(
       req.body?.employeeIds,
       req.body?.active,
@@ -5528,11 +6089,18 @@ app.post("/api/users/bulk-status", requireUser, requirePermission("manage_employ
     }
 
     const changedEmployees = plan.employees.filter((employee) => (employee.active === 1) !== plan.active);
-    const updateStatus = db.prepare("UPDATE users SET active=? WHERE id=?");
+    const updateScope = employeeTenantScope(req.user!, "users");
+    const updateStatus = db.prepare(`UPDATE users SET active=? WHERE id=? AND ${updateScope.sql}`);
     const deleteSession = db.prepare("DELETE FROM sessions WHERE user_id=?");
+    const deleteRecoveryCode = db.prepare("DELETE FROM password_recovery_codes WHERE user_id=?");
+    const deleteEmailVerificationCode = db.prepare("DELETE FROM email_verification_codes WHERE user_id=?");
     for (const employee of changedEmployees) {
-      updateStatus.run(plan.active ? 1 : 0, employee.id);
-      if (!plan.active) deleteSession.run(employee.id);
+      updateStatus.run(plan.active ? 1 : 0, employee.id, ...updateScope.params);
+      if (!plan.active) {
+        deleteSession.run(employee.id);
+        deleteRecoveryCode.run(employee.id);
+        deleteEmailVerificationCode.run(employee.id);
+      }
       audit(
         req.user!.id,
         plan.active ? "user.activate" : "user.deactivate",
@@ -5573,20 +6141,33 @@ app.post("/api/users/bulk-status", requireUser, requirePermission("manage_employ
 app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del empleado no es válido." });
+  const tenantScope = employeeTenantScope(req.user!);
   const current = db.prepare(`
-    SELECT id,name,username,role,active,access_role_id AS accessRoleId
-    FROM users WHERE id=?
-  `).get(id) as
+    SELECT id,name,username,email,email_verified_at AS emailVerifiedAt,role,active,
+      access_role_id AS accessRoleId,is_superadmin AS isSuperadmin
+    FROM users u WHERE u.id=? AND ${tenantScope.sql}
+  `).get(id, ...tenantScope.params) as
     | {
         id: number;
         name: string;
         username: string;
+        email: string;
+        emailVerifiedAt: string | null;
         role: "admin" | "manager" | "cashier";
         active: number;
         accessRoleId: string | null;
+        isSuperadmin: number;
       }
     | undefined;
   if (!current) return res.status(404).json({ error: "No se encontró al empleado." });
+  if (current.isSuperadmin === 1) {
+    return res.status(403).json({ error: "La cuenta superadministradora solo puede administrarse mediante variables protegidas." });
+  }
+  const targetMembership = getSaasTenantMembership(db, id);
+  if (req.user!.tenantAccountId !== undefined &&
+    (targetMembership?.accountId !== req.user!.tenantAccountId || targetMembership.role !== "member")) {
+    return res.status(404).json({ error: "No se encontró al empleado de esta organización." });
+  }
   const currentStoreIds = getUserStoreIds(id);
   if (!canManageEmployeeWithinScope(req.user!.role, current.role, currentStoreIds, req.user!.storeId)) {
     return res.status(404).json({ error: "No se encontró al empleado." });
@@ -5594,6 +6175,12 @@ app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (r
   const parsed = validateEmployeeInput(req.body, false);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   const { name, username, role, password, pin, loginPin, clearLoginPin, active } = parsed.value;
+  const email = parsed.value.email ?? "";
+  const emailChanged = current.email.toLowerCase() !== email.toLowerCase();
+  const emailVerifiedAt = emailChanged ? null : current.emailVerifiedAt;
+  if (req.user!.tenantAccountId !== undefined && role === "admin") {
+    return res.status(403).json({ error: "No se puede asignar un rol de administrador global dentro de una organización." });
+  }
   const nextAccessRoleId = parsed.value.accessRoleId === undefined
     ? current.accessRoleId
     : parsed.value.accessRoleId;
@@ -5606,7 +6193,11 @@ app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (r
   }
   if (nextAccessRoleId) {
     if (role === "admin") return res.status(400).json({ error: "Los administradores no pueden usar un rol de acceso personalizado." });
-    const accessRole = db.prepare("SELECT base_role FROM access_roles WHERE id=?").get(nextAccessRoleId) as
+    const accessRoleScope = accessRoleTenantScope(req.user!);
+    const accessRole = db.prepare(`
+      SELECT access_roles.base_role FROM access_roles
+      WHERE access_roles.id=? AND ${accessRoleScope.sql}
+    `).get(nextAccessRoleId, ...accessRoleScope.params) as
       | { base_role: ManagedRole }
       | undefined;
     if (!accessRole) return res.status(404).json({ error: "No se encontró el rol de acceso seleccionado." });
@@ -5615,7 +6206,7 @@ app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (r
     }
   }
   const duplicate = db.prepare("SELECT id FROM users WHERE username=? COLLATE NOCASE AND id<>?").get(username, id);
-  if (duplicate) return res.status(409).json({ error: "Ese nombre de usuario ya está en uso." });
+  if (duplicate) return res.status(409).json({ error: "Ese nombre de usuario ya pertenece a otra cuenta. Debe ser único entre todas las organizaciones." });
 
   const nextActive = active ?? current.active === 1;
   const requestedStoreIds = req.user!.role !== "admin"
@@ -5623,6 +6214,9 @@ app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (r
     : parsed.value.storeIds ??
     (current.role === "admin" && role !== "admin" ? [req.user!.storeId] : getUserStoreIds(id));
   const storeIds = role === "admin" ? [] : requestedStoreIds;
+  if (storeIds.some((storeId) => !storeIsAccessible(req.user!, storeId))) {
+    return res.status(403).json({ error: "No puedes asignar empleados a sucursales de otra organización." });
+  }
   if (role !== "admin" && !validAssignedStores(storeIds)) {
     return res.status(400).json({ error: "Asigna al menos una sucursal activa al empleado." });
   }
@@ -5635,16 +6229,21 @@ app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (r
 
   db.exec("BEGIN");
   try {
+    const updateScope = employeeTenantScope(req.user!, "users");
     if (password) {
-      db.prepare("UPDATE users SET name=?,username=?,role=?,access_role_id=?,active=?,password_hash=? WHERE id=?")
-        .run(name, username, role, nextAccessRoleId, nextActive ? 1 : 0, hashPassword(password), id);
+      db.prepare(`UPDATE users SET name=?,username=?,email=?,email_verified_at=?,role=?,access_role_id=?,active=?,password_hash=? WHERE id=? AND ${updateScope.sql}`)
+        .run(name, username, email, emailVerifiedAt, role, nextAccessRoleId, nextActive ? 1 : 0, hashPassword(password), id, ...updateScope.params);
     } else {
-      db.prepare("UPDATE users SET name=?,username=?,role=?,access_role_id=?,active=? WHERE id=?")
-        .run(name, username, role, nextAccessRoleId, nextActive ? 1 : 0, id);
+      db.prepare(`UPDATE users SET name=?,username=?,email=?,email_verified_at=?,role=?,access_role_id=?,active=? WHERE id=? AND ${updateScope.sql}`)
+        .run(name, username, email, emailVerifiedAt, role, nextAccessRoleId, nextActive ? 1 : 0, id, ...updateScope.params);
     }
     db.prepare("DELETE FROM user_stores WHERE user_id=?").run(id);
     const assignStore = db.prepare("INSERT INTO user_stores(user_id,store_id) VALUES(?,?)");
     for (const storeId of storeIds) assignStore.run(id, storeId);
+    db.prepare("DELETE FROM password_recovery_codes WHERE user_id=?").run(id);
+    if (emailChanged || !nextActive) {
+      db.prepare("DELETE FROM email_verification_codes WHERE user_id=?").run(id);
+    }
     if (pin) {
       db.prepare(`
         INSERT INTO employee_pins(user_id,pin_hash,updated_at) VALUES(?,?,?)
@@ -5687,7 +6286,8 @@ app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (r
   });
   res.json({
     ...db.prepare(`
-      SELECT u.id,u.name,u.username,u.role,u.access_role_id AS accessRoleId,
+      SELECT u.id,u.name,u.username,u.email,u.email_verified_at AS emailVerifiedAt,
+        u.role,u.access_role_id AS accessRoleId,
         role.name AS accessRoleName,u.active,u.created_at
       FROM users u LEFT JOIN access_roles role ON role.id=u.access_role_id
       WHERE u.id=?
@@ -5698,10 +6298,11 @@ app.put("/api/users/:id", requireUser, requirePermission("manage_employees"), (r
 
 app.get("/api/discounts", requireUser, (req: AuthRequest, res) => {
   const isAdmin = req.user?.role === "admin";
+  const discountScope = tenantDataScope(req.user!, "d");
   const rows = db.prepare(`
     SELECT d.id,d.name,d.discount_type,d.value,d.restricted,d.active,d.created_at,d.updated_at
     FROM discounts d
-    WHERE ?=1 OR (
+    WHERE ${discountScope.sql} AND (?=1 OR (
       d.active=1 AND (
         NOT EXISTS(SELECT 1 FROM discount_store_assignments assigned WHERE assigned.discount_id=d.id)
         OR EXISTS(
@@ -5709,9 +6310,9 @@ app.get("/api/discounts", requireUser, (req: AuthRequest, res) => {
           WHERE assigned.discount_id=d.id AND assigned.store_id=?
         )
       )
-    )
+    ))
     ORDER BY d.name,d.id
-  `).all(isAdmin ? 1 : 0, req.user!.storeId) as Array<{
+  `).all(...discountScope.params, isAdmin ? 1 : 0, req.user!.storeId) as Array<{
     id:number; name:string; discount_type:"percentage"|"amount"; value:number|null;
     restricted:number; active:number; created_at:string; updated_at:string;
   }>;
@@ -5722,10 +6323,12 @@ app.post("/api/discounts", requireUser, requirePermission("manage_discounts"), (
   const parsed = validateDiscountInput(req.body);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
   const { name, discountType, value, restricted, storeIds } = parsed.value;
+  const discountScope = tenantDataScope(req.user!, "d");
   if (!validDiscountStores(storeIds)) {
     return res.status(400).json({ error: "Selecciona solo tiendas activas." });
   }
-  if (db.prepare("SELECT id FROM discounts WHERE name=? COLLATE NOCASE").get(name)) {
+  if (db.prepare(`SELECT d.id FROM discounts d WHERE d.name=? COLLATE NOCASE AND ${discountScope.sql}`)
+    .get(name, ...discountScope.params)) {
     return res.status(409).json({ error: "Ya existe un descuento con ese nombre." });
   }
   const now = new Date().toISOString();
@@ -5733,9 +6336,10 @@ app.post("/api/discounts", requireUser, requirePermission("manage_discounts"), (
   try {
     db.exec("BEGIN");
     const result = db.prepare(`
-      INSERT INTO discounts(name,discount_type,value,restricted,created_by,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?)
-    `).run(name, discountType, value, restricted ? 1 : 0, req.user!.id, now, now);
+      INSERT INTO discounts(name,discount_type,value,restricted,created_by,created_at,updated_at,account_id)
+      VALUES(?,?,?,?,?,?,?,?)
+    `).run(name, discountType, value, restricted ? 1 : 0, req.user!.id, now, now,
+      req.user!.tenantAccountId ?? null);
     discountId = Number(result.lastInsertRowid);
     const assignStore = db.prepare("INSERT INTO discount_store_assignments(discount_id,store_id) VALUES(?,?)");
     for (const storeId of storeIds) assignStore.run(discountId, storeId);
@@ -5760,7 +6364,9 @@ app.post("/api/discounts", requireUser, requirePermission("manage_discounts"), (
 app.put("/api/discounts/:id", requireUser, requirePermission("manage_discounts"), (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del descuento no es válido." });
-  const current = db.prepare("SELECT id FROM discounts WHERE id=?").get(id);
+  const discountScope = tenantDataScope(req.user!, "d");
+  const current = db.prepare(`SELECT d.id FROM discounts d WHERE d.id=? AND ${discountScope.sql}`)
+    .get(id, ...discountScope.params);
   if (!current) return res.status(404).json({ error: "No se encontró el descuento." });
   const parsed = validateDiscountInput(req.body);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
@@ -5768,7 +6374,8 @@ app.put("/api/discounts/:id", requireUser, requirePermission("manage_discounts")
   if (!validDiscountStores(storeIds)) {
     return res.status(400).json({ error: "Selecciona solo tiendas activas." });
   }
-  if (db.prepare("SELECT id FROM discounts WHERE name=? COLLATE NOCASE AND id<>?").get(name, id)) {
+  if (db.prepare(`SELECT d.id FROM discounts d WHERE d.name=? COLLATE NOCASE AND d.id<>? AND ${discountScope.sql}`)
+    .get(name, id, ...discountScope.params)) {
     return res.status(409).json({ error: "Ya existe un descuento con ese nombre." });
   }
   const now = new Date().toISOString();
@@ -5777,8 +6384,8 @@ app.put("/api/discounts/:id", requireUser, requirePermission("manage_discounts")
     db.prepare(`
       UPDATE discounts
       SET name=?,discount_type=?,value=?,restricted=?,updated_at=?
-      WHERE id=?
-    `).run(name, discountType, value, restricted ? 1 : 0, now, id);
+      WHERE id=? AND ${discountScope.sql}
+    `).run(name, discountType, value, restricted ? 1 : 0, now, id, ...discountScope.params);
     db.prepare("DELETE FROM discount_store_assignments WHERE discount_id=?").run(id);
     const assignStore = db.prepare("INSERT INTO discount_store_assignments(discount_id,store_id) VALUES(?,?)");
     for (const storeId of storeIds) assignStore.run(id, storeId);
@@ -5806,8 +6413,9 @@ app.put("/api/discounts/:id/status", requireUser, requirePermission("manage_disc
   if (typeof req.body?.active !== "boolean") {
     return res.status(400).json({ error: "El estado del descuento no es válido." });
   }
-  const result = db.prepare("UPDATE discounts SET active=?,updated_at=? WHERE id=?")
-    .run(req.body.active ? 1 : 0, new Date().toISOString(), id);
+  const discountScope = tenantDataScope(req.user!, "d");
+  const result = db.prepare(`UPDATE discounts SET active=?,updated_at=? WHERE id=? AND ${discountScope.sql}`)
+    .run(req.body.active ? 1 : 0, new Date().toISOString(), id, ...discountScope.params);
   if (result.changes !== 1) return res.status(404).json({ error: "No se encontró el descuento." });
   audit(req.user?.id, req.body.active ? "discount.activate" : "discount.deactivate", "discount", String(id));
   res.json({ id, active: req.body.active });
@@ -5819,12 +6427,13 @@ app.post("/api/discounts/archive", requireUser, requirePermission("manage_discou
   const discountIds = parsed.value;
   const placeholders = discountIds.map(() => "?").join(",");
   const isAdmin = req.user?.role === "admin";
+  const discountScope = tenantDataScope(req.user!, "d");
   try {
     db.exec("BEGIN IMMEDIATE");
     const rows = db.prepare(`
       SELECT d.id,d.name,d.active
       FROM discounts d
-      WHERE d.id IN (${placeholders}) AND (
+      WHERE d.id IN (${placeholders}) AND ${discountScope.sql} AND (
         ?=1 OR (
           d.active=1 AND (
             NOT EXISTS(SELECT 1 FROM discount_store_assignments assigned WHERE assigned.discount_id=d.id)
@@ -5835,15 +6444,15 @@ app.post("/api/discounts/archive", requireUser, requirePermission("manage_discou
           )
         )
       )
-    `).all(...discountIds, isAdmin ? 1 : 0, req.user!.storeId) as Array<{
+    `).all(...discountIds, ...discountScope.params, isAdmin ? 1 : 0, req.user!.storeId) as Array<{
       id: number; name: string; active: number;
     }>;
     if (rows.length !== discountIds.length) {
       throw Object.assign(new Error("No se encontraron todos los descuentos seleccionados."), { status: 404 });
     }
 
-    db.prepare(`UPDATE discounts SET active=0,updated_at=? WHERE id IN (${placeholders})`)
-      .run(new Date().toISOString(), ...discountIds);
+    db.prepare(`UPDATE discounts SET active=0,updated_at=? WHERE id IN (${placeholders}) AND ${discountScope.sql}`)
+      .run(new Date().toISOString(), ...discountIds, ...discountScope.params);
     for (const row of rows) {
       if (row.active) audit(req.user!.id, "discount.archive", "discount", String(row.id), { name: row.name });
     }
@@ -6152,7 +6761,7 @@ app.post("/api/shifts/open", requireUser, (req: AuthRequest, res) => {
   }
   const openingCash = roundMoney(openingCashInput);
   const result = db.prepare("INSERT INTO shifts(user_id,store_id,opening_cash,currency,status,opened_at) VALUES(?,?,?,?,?,?)")
-    .run(userId, storeId, openingCash, systemCurrency(), "open", new Date().toISOString());
+    .run(userId, storeId, openingCash, systemCurrency(req.user!.tenantAccountId), "open", new Date().toISOString());
   audit(req.user?.id, "shift.open", "shift", String(result.lastInsertRowid), { openingCash });
   res.status(201).json(db.prepare("SELECT * FROM shifts WHERE id=?").get(result.lastInsertRowid));
 });
@@ -6354,16 +6963,18 @@ app.put("/api/pos-settings/receipt", requireUser, requireAdmin, (req: AuthReques
 });
 
 app.get("/api/pos-settings/kitchen-printers", requireUser, (req: AuthRequest, res) => {
+  const categoryScope = tenantDataScope(req.user!, "category");
   res.json(db.prepare(`
     SELECT printer.id,printer.name,printer.category_id AS categoryId,category.name AS categoryName,
            printer.active,printer.updated_at AS updatedAt
     FROM kitchen_printers printer
-    LEFT JOIN categories category ON category.id=printer.category_id
+    LEFT JOIN categories category ON category.id=printer.category_id AND ${categoryScope.sql}
     WHERE printer.store_id=? ORDER BY printer.name,printer.id
-  `).all(req.user!.storeId));
+  `).all(...categoryScope.params, req.user!.storeId));
 });
 
 app.put("/api/pos-settings/kitchen-printers", requireUser, requirePermission("manage_printers"), (req: AuthRequest, res) => {
+  const categoryScope = tenantDataScope(req.user!, "c");
   const input = req.body?.printers;
   if (!Array.isArray(input) || input.length > 8) {
     return res.status(400).json({ error: "Configura como máximo 8 destinos de impresión." });
@@ -6377,7 +6988,8 @@ app.put("/api/pos-settings/kitchen-printers", requireUser, requirePermission("ma
     const name = typeof candidate.name === "string" ? candidate.name.trim() : "";
     const categoryName = typeof candidate.categoryName === "string" ? candidate.categoryName.trim() : "";
     const categoryId = categoryName
-      ? Number((db.prepare("SELECT id FROM categories WHERE name=? COLLATE NOCASE AND active=1").get(categoryName) as { id: number } | undefined)?.id)
+      ? Number((db.prepare(`SELECT c.id FROM categories c WHERE c.name=? COLLATE NOCASE AND c.active=1 AND ${categoryScope.sql}`)
+        .get(categoryName, ...categoryScope.params) as { id: number } | undefined)?.id)
       : null;
     const normalizedName = name.toLocaleLowerCase();
     if (!name || name.length > 60 || names.has(normalizedName) ||
@@ -6407,7 +7019,9 @@ app.put("/api/pos-settings/kitchen-printers", requireUser, requirePermission("ma
   res.json({ printers, updatedAt, printMode: "browser-dialog" });
 });
 
-function recipePayload(recipeId: number) {
+function recipePayload(recipeId: number, user: AuthUser) {
+  const recipeScope = tenantDataScope(user, "recipe");
+  const productScope = tenantDataScope(user, "product");
   const recipe = db.prepare(`
     SELECT recipe.id,recipe.product_id AS productId,product.name AS productName,
            product.unit_code AS unitCode,product.package_unit_code AS packageUnitCode,
@@ -6415,8 +7029,8 @@ function recipePayload(recipeId: number) {
            recipe.yield_quantity AS yieldQuantity,
            recipe.active,recipe.created_at AS createdAt,recipe.updated_at AS updatedAt
     FROM recipes recipe JOIN products product ON product.id=recipe.product_id
-    WHERE recipe.id=?
-  `).get(recipeId) as {
+    WHERE recipe.id=? AND ${recipeScope.sql} AND ${productScope.sql}
+  `).get(recipeId, ...recipeScope.params, ...productScope.params) as {
     id: number; productId: number; productName: string; unitCode: string; packageUnitCode: string;
     packageFactor: number; yieldQuantity: number; active: number; createdAt: string; updatedAt: string;
   } | undefined;
@@ -6425,32 +7039,35 @@ function recipePayload(recipeId: number) {
     SELECT line.ingredient_product_id AS productId,product.name,product.unit_code AS unitCode,
            product.package_unit_code AS packageUnitCode,product.package_factor AS packageFactor,line.quantity
     FROM recipe_lines line JOIN products product ON product.id=line.ingredient_product_id
-    WHERE line.recipe_id=? ORDER BY line.id
-  `).all(recipeId);
+    WHERE line.recipe_id=? AND ${productScope.sql} ORDER BY line.id
+  `).all(recipeId, ...productScope.params);
   return { ...recipe, ingredients };
 }
 
-app.get("/api/recipes", requireUser, requirePermission("manage_recipes"), (_req, res) => {
-  const ids = db.prepare("SELECT id FROM recipes ORDER BY active DESC,id").all() as Array<{ id: number }>;
-  res.json(ids.map(({ id }) => recipePayload(id)).filter(Boolean));
+app.get("/api/recipes", requireUser, requirePermission("manage_recipes"), (req: AuthRequest, res) => {
+  const scope = tenantDataScope(req.user!, "recipe");
+  const ids = db.prepare(`SELECT recipe.id FROM recipes recipe WHERE ${scope.sql} ORDER BY recipe.active DESC,recipe.id`)
+    .all(...scope.params) as Array<{ id: number }>;
+  res.json(ids.map(({ id }) => recipePayload(id, req.user!)).filter(Boolean));
 });
 
 app.post("/api/recipes", requireUser, requirePermission("manage_recipes"), (req: AuthRequest, res) => {
   const validation = validateRecipeDefinition(req.body);
   if (!validation.ok) return res.status(400).json({ error: validation.error });
-  const yieldQuantity = convertProductQuantity(validation.productId, validation.yieldQuantity, validation.yieldUnitCode);
+  const productScope = tenantDataScope(req.user!, "p");
+  const output = db.prepare(`SELECT p.id,p.active FROM products p WHERE p.id=? AND ${productScope.sql}`)
+    .get(validation.productId, ...productScope.params) as { id: number; active: number } | undefined;
+  if (!output || output.active !== 1) return res.status(400).json({ error: "El artículo de producción debe estar activo." });
+  const yieldQuantity = convertProductQuantity(validation.productId, validation.yieldQuantity, validation.yieldUnitCode, req.user!);
   if (yieldQuantity === null || yieldQuantity <= 0) {
     return res.status(400).json({ error: "El rendimiento debe usar una unidad compatible con el artículo producido." });
   }
-  const output = db.prepare("SELECT id,active FROM products WHERE id=?").get(validation.productId) as
-    | { id: number; active: number }
-    | undefined;
-  if (!output || output.active !== 1) return res.status(400).json({ error: "El artículo de producción debe estar activo." });
   if (db.prepare("SELECT id FROM product_variants WHERE product_id=? AND active=1 LIMIT 1").get(validation.productId)) {
     return res.status(400).json({ error: "Los artículos con variantes no se pueden usar como producto de salida de una receta." });
   }
   for (const ingredient of validation.ingredients) {
-    const product = db.prepare("SELECT id,active FROM products WHERE id=?").get(ingredient.productId) as
+    const product = db.prepare(`SELECT p.id,p.active FROM products p WHERE p.id=? AND ${productScope.sql}`)
+      .get(ingredient.productId, ...productScope.params) as
       | { id: number; active: number }
       | undefined;
     if (!product || product.active !== 1) return res.status(400).json({ error: "Todos los ingredientes deben estar activos." });
@@ -6460,7 +7077,7 @@ app.post("/api/recipes", requireUser, requirePermission("manage_recipes"), (req:
   }
   const normalizedIngredients: Array<{ productId: number; quantity: number }> = [];
   for (const ingredient of validation.ingredients) {
-    const quantity = convertProductQuantity(ingredient.productId, ingredient.quantity, ingredient.unitCode);
+    const quantity = convertProductQuantity(ingredient.productId, ingredient.quantity, ingredient.unitCode, req.user!);
     if (quantity === null) {
       return res.status(400).json({ error: "Las unidades de los ingredientes deben ser compatibles con las unidades base de sus artículos." });
     }
@@ -6474,8 +7091,8 @@ app.post("/api/recipes", requireUser, requirePermission("manage_recipes"), (req:
   let recipeId: number;
   try {
     const result = db.prepare(`
-      INSERT INTO recipes(product_id,yield_quantity,created_by,created_at,updated_at) VALUES(?,?,?,?,?)
-    `).run(validation.productId, yieldQuantity, req.user!.id, now, now);
+      INSERT INTO recipes(product_id,yield_quantity,created_by,created_at,updated_at,account_id) VALUES(?,?,?,?,?,?)
+    `).run(validation.productId, yieldQuantity, req.user!.id, now, now, req.user!.tenantAccountId ?? null);
     recipeId = Number(result.lastInsertRowid);
     const insertLine = db.prepare("INSERT INTO recipe_lines(recipe_id,ingredient_product_id,quantity) VALUES(?,?,?)");
     for (const ingredient of normalizedIngredients) insertLine.run(recipeId, ingredient.productId, ingredient.quantity);
@@ -6485,7 +7102,7 @@ app.post("/api/recipes", requireUser, requirePermission("manage_recipes"), (req:
     throw error;
   }
   audit(req.user!.id, "recipe.create", "recipe", String(recipeId), validation);
-  res.status(201).json(recipePayload(recipeId));
+  res.status(201).json(recipePayload(recipeId, req.user!));
 });
 
 app.put("/api/recipes/:id", requireUser, requirePermission("manage_recipes"), (req: AuthRequest, res) => {
@@ -6493,28 +7110,30 @@ app.put("/api/recipes/:id", requireUser, requirePermission("manage_recipes"), (r
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador de receta no es válido." });
   const validation = validateRecipeDefinition(req.body);
   if (!validation.ok) return res.status(400).json({ error: validation.error });
-  const yieldQuantity = convertProductQuantity(validation.productId, validation.yieldQuantity, validation.yieldUnitCode);
+  const recipeScope = tenantDataScope(req.user!, "recipe");
+  const productScope = tenantDataScope(req.user!, "p");
+  const recipe = db.prepare(`SELECT recipe.id,recipe.product_id FROM recipes recipe WHERE recipe.id=? AND ${recipeScope.sql}`)
+    .get(id, ...recipeScope.params) as { id: number; product_id: number } | undefined;
+  if (!recipe) return res.status(404).json({ error: "No se encontró la receta." });
+  const output = db.prepare(`SELECT p.id FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+    .get(validation.productId, ...productScope.params);
+  if (!output) return res.status(400).json({ error: "El artículo de producción debe estar activo." });
+  const yieldQuantity = convertProductQuantity(validation.productId, validation.yieldQuantity, validation.yieldUnitCode, req.user!);
   if (yieldQuantity === null || yieldQuantity <= 0) {
     return res.status(400).json({ error: "El rendimiento debe usar una unidad compatible con el artículo producido." });
   }
-  const recipe = db.prepare("SELECT id,product_id FROM recipes WHERE id=?").get(id) as
-    | { id: number; product_id: number }
-    | undefined;
-  if (!recipe) return res.status(404).json({ error: "No se encontró la receta." });
   if (recipe.product_id !== validation.productId) {
     return res.status(409).json({ error: "No se puede cambiar el artículo de salida de una receta existente." });
   }
-  if (!db.prepare("SELECT id FROM products WHERE id=? AND active=1").get(validation.productId)) {
-    return res.status(400).json({ error: "El artículo de producción debe estar activo." });
-  }
   const ingredientsValid = validation.ingredients.every((ingredient) =>
-    Boolean(db.prepare("SELECT id FROM products WHERE id=? AND active=1").get(ingredient.productId)) &&
+    Boolean(db.prepare(`SELECT p.id FROM products p WHERE p.id=? AND p.active=1 AND ${productScope.sql}`)
+      .get(ingredient.productId, ...productScope.params)) &&
     !db.prepare("SELECT id FROM product_variants WHERE product_id=? AND active=1 LIMIT 1").get(ingredient.productId)
   );
   if (!ingredientsValid) return res.status(400).json({ error: "Todos los ingredientes deben estar activos." });
   const normalizedIngredients: Array<{ productId: number; quantity: number }> = [];
   for (const ingredient of validation.ingredients) {
-    const quantity = convertProductQuantity(ingredient.productId, ingredient.quantity, ingredient.unitCode);
+    const quantity = convertProductQuantity(ingredient.productId, ingredient.quantity, ingredient.unitCode, req.user!);
     if (quantity === null) {
       return res.status(400).json({ error: "Las unidades de los ingredientes deben ser compatibles con las unidades base de sus artículos." });
     }
@@ -6529,21 +7148,25 @@ app.put("/api/recipes/:id", requireUser, requirePermission("manage_recipes"), (r
     db.prepare("DELETE FROM recipe_lines WHERE recipe_id=?").run(id);
     const insertLine = db.prepare("INSERT INTO recipe_lines(recipe_id,ingredient_product_id,quantity) VALUES(?,?,?)");
     for (const ingredient of normalizedIngredients) insertLine.run(id, ingredient.productId, ingredient.quantity);
-    db.prepare("UPDATE recipes SET yield_quantity=?,updated_at=? WHERE id=?").run(yieldQuantity, now, id);
+    db.prepare(`UPDATE recipes SET yield_quantity=?,updated_at=? WHERE id=? AND ${recipeScope.sql}`)
+      .run(yieldQuantity, now, id, ...recipeScope.params);
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
   }
   audit(req.user!.id, "recipe.update", "recipe", String(id), validation);
-  res.json(recipePayload(id));
+  res.json(recipePayload(id, req.user!));
 });
 
 app.delete("/api/recipes/:id", requireUser, requirePermission("manage_recipes"), (req: AuthRequest, res) => {
   const id = Number(req.params.id);
-  const recipe = db.prepare("SELECT id FROM recipes WHERE id=?").get(id);
+  const scope = tenantDataScope(req.user!, "recipe");
+  const recipe = db.prepare(`SELECT recipe.id FROM recipes recipe WHERE recipe.id=? AND ${scope.sql}`)
+    .get(id, ...scope.params);
   if (!recipe) return res.status(404).json({ error: "No se encontró la receta." });
-  db.prepare("UPDATE recipes SET active=0,updated_at=? WHERE id=?").run(new Date().toISOString(), id);
+  db.prepare(`UPDATE recipes SET active=0,updated_at=? WHERE id=? AND ${scope.sql}`)
+    .run(new Date().toISOString(), id, ...scope.params);
   audit(req.user!.id, "recipe.archive", "recipe", String(id));
   res.status(204).send();
 });
@@ -6678,12 +7301,7 @@ app.get("/api/productions/export.csv", requireUser, requirePermission("manage_re
     WHERE ${where.join(" AND ")}
     ORDER BY tx.created_at DESC,tx.id DESC
   `).all(...parameters) as Array<Record<string, string | number | null>>;
-  const csvCell = (value: string | number | null) => {
-    let text = String(value ?? "");
-    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-    return `"${text.replace(/"/g, '""')}"`;
-  };
-  const csv = [
+  const csv = serializeCsvRows([
     ["ID", "Tipo", "Fecha", "Sucursal", "Artículos y costo unitario estimado", "Estado", "Empleado", "Nota"],
     ...rows.map((row) => [
       row.id,
@@ -6695,10 +7313,10 @@ app.get("/api/productions/export.csv", requireUser, requirePermission("manage_re
       row.employeeName,
       row.notes
     ])
-  ].map((line) => line.map(csvCell).join(",")).join("\r\n");
+  ]);
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", 'attachment; filename="operaciones-inventario.csv"');
-  res.send(`\uFEFF${csv}`);
+  res.send(csv);
 });
 
 app.get("/api/productions/:id", requireUser, requirePermission("manage_recipes"), (req: AuthRequest, res) => {
@@ -6791,12 +7409,14 @@ app.post("/api/productions", requireUser, requirePermission("manage_recipes"), (
   }
   try {
     const normalizedItems: Array<{ recipeId: number; quantity: number }> = [];
+    const recipeScope = tenantDataScope(req.user!, "recipe");
     for (const item of items) {
       const recipe = db.prepare(`
-        SELECT product_id AS productId FROM recipes WHERE id=? AND active=1
-      `).get(item.recipeId) as { productId: number } | undefined;
+        SELECT recipe.product_id AS productId FROM recipes recipe
+        WHERE recipe.id=? AND recipe.active=1 AND ${recipeScope.sql}
+      `).get(item.recipeId, ...recipeScope.params) as { productId: number } | undefined;
       if (!recipe) return res.status(404).json({ error: "La receta no existe o está archivada." });
-      const quantity = convertProductQuantity(recipe.productId, item.quantity, item.unitCode);
+      const quantity = convertProductQuantity(recipe.productId, item.quantity, item.unitCode, req.user!);
       if (quantity === null || quantity <= 0 || quantity > 10000) {
         return res.status(400).json({ error: "La cantidad debe usar una unidad compatible con el artículo de la receta." });
       }
@@ -7168,32 +7788,27 @@ app.post(
   }
 );
 
-function openTicketsEnabled() {
-  const setting = db.prepare("SELECT value FROM system_settings WHERE key='open_tickets_enabled'").get() as
-    | { value: string }
-    | undefined;
+function openTicketsEnabled(accountId?: number) {
+  const setting = getSystemSetting("open_tickets_enabled", accountId);
   if (!setting) return true;
   return setting.value === "true";
 }
 
-function requireOpenTicketsEnabled() {
-  if (!openTicketsEnabled()) {
+function requireOpenTicketsEnabled(accountId?: number) {
+  if (!openTicketsEnabled(accountId)) {
     throw Object.assign(new Error("La función de Tickets abiertos está desactivada."), { status: 409 });
   }
 }
 
-app.get("/api/pos-settings/open-tickets", requireUser, (_req, res) => {
-  res.json({ enabled: openTicketsEnabled() });
+app.get("/api/pos-settings/open-tickets", requireUser, (req: AuthRequest, res) => {
+  res.json({ enabled: openTicketsEnabled(req.user!.tenantAccountId) });
 });
 
-app.put("/api/pos-settings/open-tickets", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/pos-settings/open-tickets", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const result = validateOpenTicketsEnabled(req.body?.enabled);
   if (!result.ok) return res.status(400).json({ error: result.error });
   const updatedAt = new Date().toISOString();
-  db.prepare(`
-    INSERT INTO system_settings(key,value,updated_at) VALUES('open_tickets_enabled',?,?)
-    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
-  `).run(result.value ? "true" : "false", updatedAt);
+  saveSystemSetting("open_tickets_enabled", result.value ? "true" : "false", updatedAt, req.user!.tenantAccountId);
   audit(req.user!.id, "pos.open_tickets.update", "system_settings", "open_tickets_enabled", { enabled: result.value });
   res.json({ enabled: result.value, updatedAt });
 });
@@ -7206,9 +7821,11 @@ function validateTicketOrderType(storeId: number, orderType: string) {
 
 function validateTicketProducts(storeId: number, lines: Array<{
   productId: number; variantId: number | null; unitPriceOverride: number | null;
-}>) {
+}>, user: AuthUser) {
+  const productScope = tenantDataScope(user, "p");
   for (const line of lines) {
-    const product = db.prepare("SELECT active,variable_price AS variablePrice FROM products WHERE id=?").get(line.productId) as
+    const product = db.prepare(`SELECT p.active,p.variable_price AS variablePrice FROM products p WHERE p.id=? AND ${productScope.sql}`)
+      .get(line.productId, ...productScope.params) as
       | { active: number; variablePrice: number }
       | undefined;
     if (!product || product.active !== 1) {
@@ -7232,7 +7849,7 @@ function validateTicketProducts(storeId: number, lines: Array<{
 }
 
 app.get("/api/open-tickets", requireUser, requirePermission("save_open_tickets"), (req: AuthRequest, res) => {
-  if (!openTicketsEnabled()) return res.status(409).json({ error: "La función de Tickets abiertos está desactivada." });
+  if (!openTicketsEnabled(req.user!.tenantAccountId)) return res.status(409).json({ error: "La función de Tickets abiertos está desactivada." });
   const rows = db.prepare(`
     SELECT id,name,order_type AS orderType,payload,updated_at AS updatedAt
     FROM open_tickets WHERE store_id=? ORDER BY updated_at DESC
@@ -7254,7 +7871,7 @@ app.get("/api/open-tickets", requireUser, requirePermission("save_open_tickets")
 });
 
 app.get("/api/open-tickets/:id", requireUser, requirePermission("save_open_tickets"), (req: AuthRequest, res) => {
-  if (!openTicketsEnabled()) return res.status(409).json({ error: "La función de Tickets abiertos está desactivada." });
+  if (!openTicketsEnabled(req.user!.tenantAccountId)) return res.status(409).json({ error: "La función de Tickets abiertos está desactivada." });
   const id = String(req.params.id || "");
   const row = db.prepare(`
     SELECT id,name,order_type AS orderType,payload,updated_at AS updatedAt
@@ -7275,10 +7892,10 @@ app.post("/api/open-tickets", requireUser, requirePermission("save_open_tickets"
   const validation = validateOpenTicket(req.body);
   if (!validation.ok) return res.status(400).json({ error: validation.error });
   try {
-    requireOpenTicketsEnabled();
+    requireOpenTicketsEnabled(req.user!.tenantAccountId);
     const storeId = req.user!.storeId;
     validateTicketOrderType(storeId, validation.payload.orderType);
-    validateTicketProducts(storeId, validation.payload.lines);
+    validateTicketProducts(storeId, validation.payload.lines, req.user!);
     const id = randomUUID();
     const updatedAt = new Date().toISOString();
     db.prepare(`
@@ -7300,10 +7917,10 @@ app.put("/api/open-tickets/:id", requireUser, requirePermission("save_open_ticke
   const validation = validateOpenTicket(req.body);
   if (!validation.ok) return res.status(400).json({ error: validation.error });
   try {
-    requireOpenTicketsEnabled();
+    requireOpenTicketsEnabled(req.user!.tenantAccountId);
     const storeId = req.user!.storeId;
     validateTicketOrderType(storeId, validation.payload.orderType);
-    validateTicketProducts(storeId, validation.payload.lines);
+    validateTicketProducts(storeId, validation.payload.lines, req.user!);
     const existing = db.prepare("SELECT id FROM open_tickets WHERE id=? AND store_id=?").get(id, storeId);
     if (!existing) return res.status(404).json({ error: "No se encontró el ticket abierto en esta sucursal." });
     const updatedAt = new Date().toISOString();
@@ -7322,7 +7939,7 @@ app.put("/api/open-tickets/:id", requireUser, requirePermission("save_open_ticke
 });
 
 app.delete("/api/open-tickets/:id", requireUser, requirePermission("save_open_tickets"), (req: AuthRequest, res) => {
-  if (!openTicketsEnabled()) return res.status(409).json({ error: "La función de Tickets abiertos está desactivada." });
+  if (!openTicketsEnabled(req.user!.tenantAccountId)) return res.status(409).json({ error: "La función de Tickets abiertos está desactivada." });
   const id = String(req.params.id || "");
   const result = db.prepare("DELETE FROM open_tickets WHERE id=? AND store_id=?").run(id, req.user!.storeId);
   if (result.changes === 0) return res.status(404).json({ error: "No se encontró el ticket abierto en esta sucursal." });
@@ -7546,10 +8163,10 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
     }
   }
   if (!Array.isArray(body.lines) || body.lines.length === 0) return res.status(400).json({ error: "Agrega al menos un artículo a la venta." });
-  const enabledPaymentMethods = paymentMethodSettings();
+  const enabledPaymentMethods = paymentMethodSettings(req.user!.tenantAccountId);
   const primaryPaymentMethod = body.paymentMethod || "Cash";
   if (typeof primaryPaymentMethod !== "string" ||
-    (!isPaymentMethodCode(primaryPaymentMethod) && !isKnownCustomPaymentMethod(primaryPaymentMethod))) {
+    (!isPaymentMethodCode(primaryPaymentMethod) && !isKnownCustomPaymentMethod(primaryPaymentMethod, req.user!.storeId))) {
     return res.status(400).json({ error: "La forma de pago no es válida." });
   }
   if (!isPaymentMethodAvailableAtStore(primaryPaymentMethod, req.user!.storeId, enabledPaymentMethods)) {
@@ -7574,13 +8191,13 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
     }
     const openTicketId = typeof body.openTicketId === "string" ? body.openTicketId.trim() : "";
     if (openTicketId) {
-      requireOpenTicketsEnabled();
+      requireOpenTicketsEnabled(req.user!.tenantAccountId);
       const savedTicket = db.prepare(`
         SELECT order_type,payload FROM open_tickets WHERE id=? AND store_id=?
       `).get(openTicketId, storeId) as { order_type: string; payload: string } | undefined;
       if (!savedTicket) throw Object.assign(new Error("El ticket abierto ya no existe en esta sucursal."), { status: 409 });
     }
-    const activeCurrency = systemCurrency();
+    const activeCurrency = systemCurrency(req.user!.tenantAccountId);
     if (body.currency !== activeCurrency) {
       throw offlineSnapshot
         ? offlineReview("La moneda del sistema cambió. Revisa la venta antes de sincronizarla.")
@@ -7631,6 +8248,7 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
       stock: number;
       trackStock: boolean;
     }> = [];
+    const productScope = tenantDataScope(req.user!, "p");
     for (const input of body.lines || []) {
       if (!isQuantityAtPrecision(input.quantity) || input.quantity <= 0 || input.quantity > 1000000) {
         throw Object.assign(new Error("La cantidad de un artículo de la venta debe ser mayor que cero y tener como máximo cinco decimales."), { status: 400 });
@@ -7640,8 +8258,8 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
                p.track_stock AS trackStock,p.unit_code AS unitCode,
                COALESCE(ss.quantity,0) AS stock,p.active
         FROM products p LEFT JOIN store_stock ss ON ss.product_id=p.id AND ss.store_id=?
-        WHERE p.id=?
-      `).get(storeId, input.productId) as
+        WHERE p.id=? AND ${productScope.sql}
+      `).get(storeId, input.productId, ...productScope.params) as
         | {
           id: number; name: string; price: number; variablePrice: number; trackStock: number;
           unitCode: string; stock: number; active: number
@@ -7802,10 +8420,11 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
       if (!Number.isSafeInteger(discountId) || discountId < 1) {
         throw Object.assign(new Error("El descuento seleccionado no es válido."), { status: 400 });
       }
+      const discountScope = tenantDataScope(req.user!, "d");
       appliedDiscountRule = db.prepare(`
-        SELECT id,name,discount_type,value,restricted
-        FROM discounts WHERE id=? AND active=1
-      `).get(discountId) as typeof appliedDiscountRule;
+        SELECT d.id,d.name,d.discount_type,d.value,d.restricted
+        FROM discounts d WHERE d.id=? AND d.active=1 AND ${discountScope.sql}
+      `).get(discountId, ...discountScope.params) as typeof appliedDiscountRule;
       if (!appliedDiscountRule) {
         throw Object.assign(new Error("El descuento seleccionado ya no está disponible."), { status: 409 });
       }
@@ -7847,7 +8466,7 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
     const eligibleSubtotal = roundMoney(Math.max(0, subtotal - allDiscounts));
     const lineNetTotal = roundMoney(lines.reduce((sum, line) =>
       sum + Math.max(0, roundMoney(line.unitPrice * line.quantity) - line.discount), 0));
-    const fallbackTaxRate = configuredTaxRate();
+    const fallbackTaxRate = configuredTaxRate(req.user!.tenantAccountId);
     let tax = 0;
     let addedTax = 0;
     let weightedTaxRate = 0;
@@ -7887,11 +8506,12 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
     if (!Number.isSafeInteger(loyaltyRedeemPoints) || loyaltyRedeemPoints < 0) {
       throw Object.assign(new Error("Los puntos de lealtad que se van a canjear deben ser un número entero."), { status: 400 });
     }
-    const loyaltyConfig = db.prepare("SELECT * FROM loyalty_config WHERE id=1").get() as {
+    const loyaltyConfig = getLoyaltyConfig(req.user!.tenantAccountId) as {
       enabled:number; earn_amount:number; earn_points:number; redeem_points:number; redeem_amount:number;
     };
     const customer = body.customerName
-      ? db.prepare("SELECT id,name,points FROM customers WHERE active=1 AND name=? COLLATE NOCASE").get(body.customerName) as
+      ? db.prepare(`SELECT c.id,c.name,c.points FROM customers c WHERE c.active=1 AND c.name=? COLLATE NOCASE AND ${tenantDataScope(req.user!, "c").sql}`)
+        .get(body.customerName, ...tenantDataScope(req.user!, "c").params) as
         | {id:number;name:string;points:number}
         | undefined
       : undefined;
@@ -7946,7 +8566,7 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
     if (Array.isArray(body.payments) && body.payments.length > 0) {
       for (const payment of body.payments) {
         const method = String(payment?.method || "");
-        if (!isPaymentMethodCode(method) && !isKnownCustomPaymentMethod(method)) {
+        if (!isPaymentMethodCode(method) && !isKnownCustomPaymentMethod(method, req.user!.storeId)) {
           throw Object.assign(new Error("Los pagos divididos contienen una forma de pago o un monto no válido."), { status: 400 });
         }
         if (!isPaymentMethodAvailableAtStore(method, req.user!.storeId, enabledPaymentMethods)) {
@@ -8017,7 +8637,7 @@ app.post("/api/sales", requireUser, requirePermission("process_sales"), (req: Au
     } else {
       const method = body.paymentMethod || "Cash";
       if (typeof method !== "string" ||
-        (!isPaymentMethodCode(method) && !isKnownCustomPaymentMethod(method))) {
+        (!isPaymentMethodCode(method) && !isKnownCustomPaymentMethod(method, req.user!.storeId))) {
         throw Object.assign(new Error("La forma de pago no es válida."), { status: 400 });
       }
       if (!isPaymentMethodAvailableAtStore(method, req.user!.storeId, enabledPaymentMethods)) {
@@ -8314,7 +8934,8 @@ app.post("/api/sales/:id/refund", requireUser, requirePermission("refund_sales")
         "Other",
         sale.payment_method,
         ...originalMethods.map((payment) => payment.method),
-        ...listCustomPaymentMethods(sale.store_id).map((method) => method.name)
+        ...listCustomPaymentMethods(sale.store_id, false, getStoreAccountId(sale.store_id))
+          .map((method) => method.name)
       ]);
       const validatedRefundPayments = validateRefundPaymentAllocations(
         refundPaymentsInput,
@@ -8369,7 +8990,10 @@ app.post("/api/sales/:id/refund", requireUser, requirePermission("refund_sales")
       }
     }
     if (sale.customer_id) {
-      const customer = db.prepare("SELECT id,points FROM customers WHERE id=? AND active=1").get(sale.customer_id) as
+      const customerAccountId = getStoreAccountId(sale.store_id);
+      const customerScope = tenantDataScope({ tenantAccountId: customerAccountId }, "c");
+      const customer = db.prepare(`SELECT c.id,c.points FROM customers c WHERE c.id=? AND c.active=1 AND ${customerScope.sql}`)
+        .get(sale.customer_id, ...customerScope.params) as
         | {id:number;points:number}
         | undefined;
       if (customer) {
@@ -8407,7 +9031,8 @@ app.post("/api/sales/:id/refund", requireUser, requirePermission("refund_sales")
           movementInsert.run(customer.id, sale.id, "refund", redeemRestore, balance,
             `Puntos canjeados restaurados por el reembolso ${sale.receipt_number}`, req.user?.id ?? null, createdAt);
         }
-        db.prepare("UPDATE customers SET points=? WHERE id=?").run(balance, customer.id);
+        db.prepare("UPDATE customers SET points=? WHERE id=? AND account_id IS ?")
+          .run(balance, customer.id, customerAccountId ?? null);
       }
     }
     const nowRefunded = db.prepare(`
@@ -9893,36 +10518,40 @@ app.put("/api/backups/settings", requireUser, requireAdmin, (req: AuthRequest, r
   res.json({ enabled, scheduled_time: scheduledTime, retention_days: backupSettings().retention_days, updated_at: updatedAt });
 });
 
-app.get("/api/system-settings", requireUser, (_req, res) => {
-  res.json({ currency: systemCurrency() });
+app.get("/api/system-settings", requireUser, (req: AuthRequest, res) => {
+  res.json({ currency: systemCurrency(req.user!.tenantAccountId) });
 });
 
 app.get("/api/payment-methods", requireUser, (req: AuthRequest, res) => {
   const isAdmin = req.user?.role === "admin";
+  const isSuperadmin = req.user?.isSuperadmin === true || req.user?.isSuperadmin === 1;
   res.json({
-    enabled: paymentMethodSettings(),
-    customMethods: listCustomPaymentMethods(isAdmin ? undefined : req.user!.storeId, isAdmin)
+    enabled: paymentMethodSettings(req.user!.tenantAccountId),
+    customMethods: listCustomPaymentMethods(
+      isAdmin ? undefined : req.user!.storeId,
+      isAdmin,
+      req.user!.tenantAccountId,
+      isSuperadmin
+    )
   });
 });
 
-app.put("/api/payment-methods", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/payment-methods", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const result = validatePaymentMethodSettings(req.body?.enabled);
   if (!result.ok) return res.status(400).json({ error: result.error });
   const updatedAt = new Date().toISOString();
-  db.prepare(`
-    INSERT INTO system_settings(key,value,updated_at) VALUES('payment_methods',?,?)
-    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
-  `).run(JSON.stringify(result.value), updatedAt);
+  saveSystemSetting("payment_methods", JSON.stringify(result.value), updatedAt, req.user!.tenantAccountId);
   audit(req.user?.id, "payment_methods.update", "system_settings", "payment_methods", result.value);
   res.json({ enabled: result.value, updatedAt });
 });
 
-app.post("/api/payment-methods/custom", requireUser, requireAdmin, (req: AuthRequest, res) => {
-  const activeStoreIds = (db.prepare("SELECT id FROM stores WHERE active=1").all() as Array<{ id: number }>)
-    .map((store) => store.id);
+app.post("/api/payment-methods/custom", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
+  const activeStoreIds = req.user!.stores.map((store) => store.id);
   const result = validateCustomPaymentMethodInput(req.body, activeStoreIds);
   if (!result.ok) return res.status(400).json({ error: result.error });
-  if (db.prepare("SELECT 1 FROM custom_payment_methods WHERE name=? COLLATE NOCASE").get(result.value.name)) {
+  const methodScope = tenantDataScope(req.user!, "cpm");
+  if (db.prepare(`SELECT 1 FROM custom_payment_methods cpm WHERE name=? COLLATE NOCASE AND ${methodScope.sql}`)
+    .get(result.value.name, ...methodScope.params)) {
     return res.status(409).json({ error: "Ya existe un método de pago con ese nombre." });
   }
   const createdAt = new Date().toISOString();
@@ -9930,8 +10559,8 @@ app.post("/api/payment-methods/custom", requireUser, requireAdmin, (req: AuthReq
   let methodId: number;
   try {
     const inserted = db.prepare(`
-      INSERT INTO custom_payment_methods(name,method_type,active,all_stores,created_at,updated_at,created_by)
-      VALUES(?,?,?,?,?,?,?)
+      INSERT INTO custom_payment_methods(name,method_type,active,all_stores,created_at,updated_at,created_by,account_id)
+      VALUES(?,?,?,?,?,?,?,?)
     `).run(
       result.value.name,
       result.value.type,
@@ -9939,7 +10568,8 @@ app.post("/api/payment-methods/custom", requireUser, requireAdmin, (req: AuthReq
       result.value.allStores ? 1 : 0,
       createdAt,
       createdAt,
-      req.user?.id ?? null
+      req.user?.id ?? null,
+      req.user!.tenantAccountId ?? null
     );
     methodId = Number(inserted.lastInsertRowid);
     const insertStore = db.prepare("INSERT INTO custom_payment_method_stores(method_id,store_id) VALUES(?,?)");
@@ -9953,19 +10583,20 @@ app.post("/api/payment-methods/custom", requireUser, requireAdmin, (req: AuthReq
   res.status(201).json({ id: methodId });
 });
 
-app.put("/api/payment-methods/custom/:id", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/payment-methods/custom/:id", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const methodId = Number(req.params.id);
   if (!Number.isSafeInteger(methodId) || methodId <= 0) {
     return res.status(400).json({ error: "El identificador del método no es válido." });
   }
-  const existing = db.prepare("SELECT id FROM custom_payment_methods WHERE id=?").get(methodId) as { id: number } | undefined;
+  const methodScope = tenantDataScope(req.user!, "cpm");
+  const existing = db.prepare(`SELECT cpm.id FROM custom_payment_methods cpm WHERE cpm.id=? AND ${methodScope.sql}`)
+    .get(methodId, ...methodScope.params) as { id: number } | undefined;
   if (!existing) return res.status(404).json({ error: "No se encontró el método personalizado." });
-  const activeStoreIds = (db.prepare("SELECT id FROM stores WHERE active=1").all() as Array<{ id: number }>)
-    .map((store) => store.id);
+  const activeStoreIds = req.user!.stores.map((store) => store.id);
   const result = validateCustomPaymentMethodInput(req.body, activeStoreIds);
   if (!result.ok) return res.status(400).json({ error: result.error });
-  if (db.prepare("SELECT 1 FROM custom_payment_methods WHERE name=? COLLATE NOCASE AND id<>?")
-    .get(result.value.name, methodId)) {
+  if (db.prepare(`SELECT 1 FROM custom_payment_methods cpm WHERE name=? COLLATE NOCASE AND id<>? AND ${methodScope.sql}`)
+    .get(result.value.name, methodId, ...methodScope.params)) {
     return res.status(409).json({ error: "Ya existe un método de pago con ese nombre." });
   }
   const updatedAt = new Date().toISOString();
@@ -9974,14 +10605,15 @@ app.put("/api/payment-methods/custom/:id", requireUser, requireAdmin, (req: Auth
     db.prepare(`
       UPDATE custom_payment_methods
       SET name=?,method_type=?,active=?,all_stores=?,updated_at=?
-      WHERE id=?
+      WHERE id=? AND ${methodScope.sql}
     `).run(
       result.value.name,
       result.value.type,
       result.value.active ? 1 : 0,
       result.value.allStores ? 1 : 0,
       updatedAt,
-      methodId
+      methodId,
+      ...methodScope.params
     );
     db.prepare("DELETE FROM custom_payment_method_stores WHERE method_id=?").run(methodId);
     const insertStore = db.prepare("INSERT INTO custom_payment_method_stores(method_id,store_id) VALUES(?,?)");
@@ -9995,12 +10627,13 @@ app.put("/api/payment-methods/custom/:id", requireUser, requireAdmin, (req: Auth
   res.json({ id: methodId, updatedAt });
 });
 
-function listTaxes() {
+function listTaxes(user?: AuthUser | { tenantAccountId?: number; isSuperadmin?: boolean | number }) {
+  const scope = user ? tenantDataScope(user, "t") : { sql: "1=1", params: [] as number[] };
   const taxes = db.prepare(`
-    SELECT id,name,rate,type,apply_by_order_type AS applyByOrderType,
-           all_stores AS allStores,active,created_at AS createdAt,updated_at AS updatedAt
-    FROM taxes ORDER BY name COLLATE NOCASE,id
-  `).all() as Array<{
+    SELECT t.id,t.name,t.rate,t.type,t.apply_by_order_type AS applyByOrderType,
+           t.all_stores AS allStores,t.active,t.created_at AS createdAt,t.updated_at AS updatedAt
+    FROM taxes t WHERE ${scope.sql} ORDER BY t.name COLLATE NOCASE,t.id
+  `).all(...scope.params) as Array<{
     id:number; name:string; rate:number; type:"added"|"included";
     applyByOrderType:number; allStores:number; active:number; createdAt:string; updatedAt:string;
   }>;
@@ -10019,38 +10652,41 @@ function listTaxes() {
   }));
 }
 
-app.get("/api/taxes", requireUser, (_req, res) => {
-  res.json(listTaxes());
+app.get("/api/taxes", requireUser, (req: AuthRequest, res) => {
+  res.json(listTaxes(req.user!));
 });
 
-app.post("/api/taxes", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.post("/api/taxes", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const result = validateTaxDefinitionInput(req.body);
   if (!result.ok) return res.status(400).json({ error: result.error });
   const tax = result.value;
   if (tax.storeIds.some((storeId) => !storeIsAccessible(req.user!, storeId))) {
     return res.status(403).json({ error: "No tienes acceso a una o más sucursales seleccionadas." });
   }
-  if (db.prepare("SELECT id FROM taxes WHERE active=1 AND name=? COLLATE NOCASE").get(tax.name)) {
+  const scope = tenantDataScope(req.user!, "t");
+  if (db.prepare(`SELECT t.id FROM taxes t WHERE t.active=1 AND t.name=? COLLATE NOCASE AND ${scope.sql}`)
+    .get(tax.name, ...scope.params)) {
     return res.status(409).json({ error: "Ya existe un impuesto activo con ese nombre." });
   }
   const now = new Date().toISOString();
   const inserted = db.prepare(`
-    INSERT INTO taxes(name,rate,type,apply_by_order_type,all_stores,active,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,1,?)
-  `).run(tax.name, tax.rate, tax.type, tax.applyByOrderType ? 1 : 0, tax.allStores ? 1 : 0, now, now);
+    INSERT INTO taxes(name,rate,type,apply_by_order_type,all_stores,active,created_at,updated_at,account_id)
+    VALUES(?,?,?,?,?,?,1,?,?)
+  `).run(tax.name, tax.rate, tax.type, tax.applyByOrderType ? 1 : 0, tax.allStores ? 1 : 0, now, now, req.user!.tenantAccountId ?? null);
   const taxId = Number(inserted.lastInsertRowid);
   const storeInsert = db.prepare("INSERT OR IGNORE INTO tax_stores(tax_id,store_id) VALUES(?,?)");
   for (const storeId of tax.storeIds) storeInsert.run(taxId, storeId);
   const orderTypeInsert = db.prepare("INSERT OR IGNORE INTO tax_order_types(tax_id,order_type) VALUES(?,?)");
   for (const orderType of tax.orderTypes) orderTypeInsert.run(taxId, orderType);
   audit(req.user?.id, "tax.create", "tax", String(taxId), tax);
-  res.status(201).json(listTaxes().find((item) => item.id === taxId));
+  res.status(201).json(listTaxes(req.user!).find((item) => item.id === taxId));
 });
 
-app.put("/api/taxes/:id", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/taxes/:id", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del impuesto no es válido." });
-  const existing = db.prepare("SELECT id FROM taxes WHERE id=?").get(id);
+  const scope = tenantDataScope(req.user!, "t");
+  const existing = db.prepare(`SELECT t.id FROM taxes t WHERE t.id=? AND ${scope.sql}`).get(id, ...scope.params);
   if (!existing) return res.status(404).json({ error: "No se encontró el impuesto." });
   const result = validateTaxDefinitionInput(req.body);
   if (!result.ok) return res.status(400).json({ error: result.error });
@@ -10058,13 +10694,16 @@ app.put("/api/taxes/:id", requireUser, requireAdmin, (req: AuthRequest, res) => 
   if (tax.storeIds.some((storeId) => !storeIsAccessible(req.user!, storeId))) {
     return res.status(403).json({ error: "No tienes acceso a una o más sucursales seleccionadas." });
   }
-  if (db.prepare("SELECT id FROM taxes WHERE active=1 AND name=? COLLATE NOCASE AND id<>?").get(tax.name, id)) {
+  if (db.prepare(`SELECT t.id FROM taxes t WHERE t.active=1 AND t.name=? COLLATE NOCASE AND t.id<>? AND ${scope.sql}`)
+    .get(tax.name, id, ...scope.params)) {
     return res.status(409).json({ error: "Ya existe otro impuesto activo con ese nombre." });
   }
   const now = new Date().toISOString();
   db.prepare(`
-    UPDATE taxes SET name=?,rate=?,type=?,apply_by_order_type=?,all_stores=?,updated_at=? WHERE id=?
-  `).run(tax.name, tax.rate, tax.type, tax.applyByOrderType ? 1 : 0, tax.allStores ? 1 : 0, now, id);
+    UPDATE taxes SET name=?,rate=?,type=?,apply_by_order_type=?,all_stores=?,updated_at=?
+    WHERE id=? AND ${scope.sql}
+  `).run(tax.name, tax.rate, tax.type, tax.applyByOrderType ? 1 : 0, tax.allStores ? 1 : 0,
+    now, id, ...scope.params);
   db.prepare("DELETE FROM tax_stores WHERE tax_id=?").run(id);
   const storeInsert = db.prepare("INSERT OR IGNORE INTO tax_stores(tax_id,store_id) VALUES(?,?)");
   for (const storeId of tax.storeIds) storeInsert.run(id, storeId);
@@ -10072,28 +10711,31 @@ app.put("/api/taxes/:id", requireUser, requireAdmin, (req: AuthRequest, res) => 
   const orderTypeInsert = db.prepare("INSERT OR IGNORE INTO tax_order_types(tax_id,order_type) VALUES(?,?)");
   for (const orderType of tax.orderTypes) orderTypeInsert.run(id, orderType);
   audit(req.user?.id, "tax.update", "tax", String(id), tax);
-  res.json(listTaxes().find((item) => item.id === id));
+  res.json(listTaxes(req.user!).find((item) => item.id === id));
 });
 
-app.delete("/api/taxes/:id", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.delete("/api/taxes/:id", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const id = Number(param(req));
   if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "El identificador del impuesto no es válido." });
-  const existing = db.prepare("SELECT id,name FROM taxes WHERE id=?").get(id) as {id:number;name:string}|undefined;
+  const scope = tenantDataScope(req.user!, "t");
+  const existing = db.prepare(`SELECT t.id,t.name FROM taxes t WHERE t.id=? AND ${scope.sql}`)
+    .get(id, ...scope.params) as {id:number;name:string}|undefined;
   if (!existing) return res.status(404).json({ error: "No se encontró el impuesto." });
-  db.prepare("UPDATE taxes SET active=0,updated_at=? WHERE id=?").run(new Date().toISOString(), id);
+  db.prepare(`UPDATE taxes SET active=0,updated_at=? WHERE id=? AND ${scope.sql}`)
+    .run(new Date().toISOString(), id, ...scope.params);
   audit(req.user?.id, "tax.archive", "tax", String(id), { name: existing.name });
   res.status(204).send();
 });
 
-app.get("/api/tax-settings", requireUser, (_req, res) => {
+app.get("/api/tax-settings", requireUser, (req: AuthRequest, res) => {
   res.json({
-    rate: configuredTaxRate(),
-    showRateInPos: showTaxRateInPos(),
-    taxes: listTaxes().filter((tax) => tax.active)
+    rate: configuredTaxRate(req.user!.tenantAccountId),
+    showRateInPos: showTaxRateInPos(req.user!.tenantAccountId),
+    taxes: listTaxes(req.user!).filter((tax) => tax.active)
   });
 });
 
-app.put("/api/tax-settings", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/tax-settings", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const body = typeof req.body === "object" && req.body !== null && !Array.isArray(req.body)
     ? req.body as Record<string, unknown>
     : {};
@@ -10115,16 +10757,10 @@ app.put("/api/tax-settings", requireUser, requireAdmin, (req: AuthRequest, res) 
   db.exec("BEGIN IMMEDIATE");
   try {
     if (rate !== undefined) {
-      db.prepare(`
-        INSERT INTO system_settings(key,value,updated_at) VALUES('tax_rate',?,?)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
-      `).run(String(rate), updatedAt);
+      saveSystemSetting("tax_rate", String(rate), updatedAt, req.user!.tenantAccountId);
     }
     if (hasVisibility) {
-      db.prepare(`
-        INSERT INTO system_settings(key,value,updated_at) VALUES('tax_rate_pos_visible',?,?)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
-      `).run(String(body.showRateInPos), updatedAt);
+      saveSystemSetting("tax_rate_pos_visible", String(body.showRateInPos), updatedAt, req.user!.tenantAccountId);
     }
     db.exec("COMMIT");
   } catch (error) {
@@ -10140,20 +10776,25 @@ app.put("/api/tax-settings", requireUser, requireAdmin, (req: AuthRequest, res) 
     });
   }
   res.json({
-    rate: rate ?? configuredTaxRate(),
-    showRateInPos: hasVisibility ? body.showRateInPos : showTaxRateInPos(),
+    rate: rate ?? configuredTaxRate(req.user!.tenantAccountId),
+    showRateInPos: hasVisibility ? body.showRateInPos : showTaxRateInPos(req.user!.tenantAccountId),
     updatedAt,
-    taxes: listTaxes().filter((tax) => tax.active)
+    taxes: listTaxes(req.user!).filter((tax) => tax.active)
   });
 });
 
-app.post("/api/system-settings/currency-quote", requireUser, requireAdmin, async (req: AuthRequest, res) => {
+app.post("/api/system-settings/currency-quote", requireUser, requireTenantAdmin, async (req: AuthRequest, res) => {
   const result = validateCurrencyCode(req.body?.currency);
   if (!result.ok) return res.status(400).json({ error: result.error });
-  const from = systemCurrency();
+  const accountId = req.user!.tenantAccountId;
+  const from = systemCurrency(accountId);
   const to = result.value;
   if (from === to) return res.status(409).json({ error: "La moneda seleccionada ya está configurada." });
-  const openShifts = (db.prepare("SELECT COUNT(*) AS count FROM shifts WHERE status='open'").get() as { count: number }).count;
+  const openShiftsQuery = accountId === undefined
+    ? db.prepare("SELECT COUNT(*) AS count FROM shifts WHERE status='open'").get()
+    : db.prepare(`SELECT COUNT(*) AS count FROM shifts WHERE status='open' AND store_id IN
+        (SELECT store_id FROM saas_account_stores WHERE account_id=?)`).get(accountId);
+  const openShifts = (openShiftsQuery as { count: number }).count;
   let liveRate: { usdToMxn: number; rateDate: string };
   try {
     liveRate = await latestUsdToMxnRate();
@@ -10167,17 +10808,24 @@ app.post("/api/system-settings/currency-quote", requireUser, requireAdmin, async
   }
   const quoteId = randomUUID();
   const expiresAt = now + 5 * 60 * 1000;
+  const productScope = tenantDataScope(req.user!, "p");
+  const groupScope = tenantDataScope(req.user!, "mg");
+  const discountScope = tenantDataScope(req.user!, "d");
   const affectedCounts = {
-    products: Number((db.prepare("SELECT COUNT(*) AS count FROM products").get() as { count: number }).count),
-    variants: Number((db.prepare("SELECT COUNT(*) AS count FROM product_variants").get() as { count: number }).count),
-    modifiers: Number((db.prepare("SELECT COUNT(*) AS count FROM modifier_options").get() as { count: number }).count),
+    products: Number((db.prepare(`SELECT COUNT(*) AS count FROM products p WHERE ${productScope.sql}`)
+      .get(...productScope.params) as { count: number }).count),
+    variants: Number((db.prepare(`SELECT COUNT(*) AS count FROM product_variants v JOIN products p ON p.id=v.product_id WHERE ${productScope.sql}`)
+      .get(...productScope.params) as { count: number }).count),
+    modifiers: Number((db.prepare(`SELECT COUNT(*) AS count FROM modifier_options mo JOIN modifier_groups mg ON mg.id=mo.group_id WHERE ${groupScope.sql}`)
+      .get(...groupScope.params) as { count: number }).count),
     discounts: Number((db.prepare(
-      "SELECT COUNT(*) AS count FROM discounts WHERE discount_type='amount' AND value IS NOT NULL"
-    ).get() as { count: number }).count)
+      `SELECT COUNT(*) AS count FROM discounts d WHERE d.discount_type='amount' AND d.value IS NOT NULL AND ${discountScope.sql}`
+    ).get(...discountScope.params) as { count: number }).count)
   };
   const multiplier = currencyConversionMultiplier(from, to, liveRate.usdToMxn);
   pendingCurrencyQuotes.set(quoteId, {
     userId: req.user!.id,
+    accountId,
     from,
     to,
     multiplier,
@@ -10200,7 +10848,7 @@ app.post("/api/system-settings/currency-quote", requireUser, requireAdmin, async
 });
 
 app.post("/api/sales/currency-quote", requireUser, requirePermission("process_sales"), async (req: AuthRequest, res) => {
-  const baseCurrency = systemCurrency();
+  const baseCurrency = systemCurrency(req.user!.tenantAccountId);
   const alternateCurrency: CurrencyCode = baseCurrency === "MXN" ? "USD" : "MXN";
   let liveRate: { usdToMxn: number; rateDate: string };
   try {
@@ -10237,35 +10885,43 @@ app.post("/api/sales/currency-quote", requireUser, requirePermission("process_sa
   });
 });
 
-app.put("/api/system-settings", requireUser, requireAdmin, (req: AuthRequest, res) => {
+app.put("/api/system-settings", requireUser, requireTenantAdmin, (req: AuthRequest, res) => {
   const result = validateCurrencyCode(req.body?.currency);
   if (!result.ok) return res.status(400).json({ error: result.error });
   const quoteId = typeof req.body?.quoteId === "string" ? req.body.quoteId : "";
   const quote = pendingCurrencyQuotes.get(quoteId);
-  if (!quote || quote.userId !== req.user!.id || quote.to !== result.value) {
+  if (!quote || quote.userId !== req.user!.id || quote.accountId !== req.user!.tenantAccountId || quote.to !== result.value) {
     return res.status(409).json({ error: "La cotización no existe o no corresponde a esta conversión. Actualiza el tipo de cambio." });
   }
-  if (quote.expiresAt <= Date.now() || quote.from !== systemCurrency()) {
+  if (quote.expiresAt <= Date.now() || quote.from !== systemCurrency(req.user!.tenantAccountId)) {
     pendingCurrencyQuotes.delete(quoteId);
     return res.status(409).json({ error: "La cotización venció o la moneda cambió. Obtén un tipo de cambio actualizado." });
   }
   pendingCurrencyQuotes.delete(quoteId);
   try {
     db.exec("BEGIN IMMEDIATE");
-    const openShifts = (db.prepare("SELECT COUNT(*) AS count FROM shifts WHERE status='open'").get() as { count: number }).count;
-    if (openShifts > 0) {
+    const openShifts = (req.user!.tenantAccountId === undefined
+      ? db.prepare("SELECT COUNT(*) AS count FROM shifts WHERE status='open'").get()
+      : db.prepare(`SELECT COUNT(*) AS count FROM shifts WHERE status='open' AND store_id IN
+          (SELECT store_id FROM saas_account_stores WHERE account_id=?)`).get(req.user!.tenantAccountId)) as { count: number };
+    if (openShifts.count > 0) {
       throw Object.assign(new Error("Cierra todos los turnos de caja antes de cambiar la moneda del sistema."), { status: 409 });
     }
-    if (systemCurrency() !== quote.from) {
+    if (systemCurrency(req.user!.tenantAccountId) !== quote.from) {
       throw Object.assign(new Error("La moneda del sistema cambió; obtén una nueva cotización."), { status: 409 });
     }
+    const productScope = tenantDataScope(req.user!, "p");
+    const groupScope = tenantDataScope(req.user!, "mg");
+    const discountScope = tenantDataScope(req.user!, "d");
     const currentCounts = {
-      products: Number((db.prepare("SELECT COUNT(*) AS count FROM products").get() as { count: number }).count),
-      variants: Number((db.prepare("SELECT COUNT(*) AS count FROM product_variants").get() as { count: number }).count),
-      modifiers: Number((db.prepare("SELECT COUNT(*) AS count FROM modifier_options").get() as { count: number }).count),
-      discounts: Number((db.prepare(
-        "SELECT COUNT(*) AS count FROM discounts WHERE discount_type='amount' AND value IS NOT NULL"
-      ).get() as { count: number }).count)
+      products: Number((db.prepare(`SELECT COUNT(*) AS count FROM products p WHERE ${productScope.sql}`)
+        .get(...productScope.params) as { count: number }).count),
+      variants: Number((db.prepare(`SELECT COUNT(*) AS count FROM product_variants v JOIN products p ON p.id=v.product_id WHERE ${productScope.sql}`)
+        .get(...productScope.params) as { count: number }).count),
+      modifiers: Number((db.prepare(`SELECT COUNT(*) AS count FROM modifier_options mo JOIN modifier_groups mg ON mg.id=mo.group_id WHERE ${groupScope.sql}`)
+        .get(...groupScope.params) as { count: number }).count),
+      discounts: Number((db.prepare(`SELECT COUNT(*) AS count FROM discounts d WHERE d.discount_type='amount' AND d.value IS NOT NULL AND ${discountScope.sql}`)
+        .get(...discountScope.params) as { count: number }).count)
     };
     if (
       currentCounts.products !== quote.affectedCounts.products ||
@@ -10276,8 +10932,11 @@ app.put("/api/system-settings", requireUser, requireAdmin, (req: AuthRequest, re
       throw Object.assign(new Error("El catálogo cambió después de la cotización. Actualízala antes de convertir."), { status: 409 });
     }
     const updatedAt = new Date().toISOString();
-    const convertedCounts = convertCatalogPrices(db, quote.multiplier, updatedAt);
-    db.prepare("UPDATE system_settings SET value=?,updated_at=? WHERE key='currency'").run(result.value, updatedAt);
+    const currencyAccountScope = req.user!.isSuperadmin === true
+      ? undefined
+      : req.user!.tenantAccountId ?? null;
+    const convertedCounts = convertCatalogPrices(db, quote.multiplier, updatedAt, currencyAccountScope);
+    saveSystemSetting("currency", result.value, updatedAt, req.user!.tenantAccountId);
     audit(req.user?.id, "system.settings.currency.convert", "system_settings", "currency", {
       from: quote.from,
       to: quote.to,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import BackOfficeDataPanel from "./BackOfficeDataPanel.vue";
 import { canShowBackOfficePage } from "../ai-availability";
 import { backOfficeSections, findBackOfficePage } from "../backoffice-catalog";
@@ -16,6 +16,7 @@ const visibleSections = computed(() =>
       ...section,
       pages: section.pages.filter((page) =>
         (page.id !== "mcp-metrics" || props.isAdmin) &&
+        (page.id !== "demo-products" || props.canManageDemoProducts) &&
         canShowBackOfficePage(page.id, props.localAiAvailable ? "connected" : "unavailable")
       )
     }))
@@ -32,6 +33,10 @@ function selectPage(pageId: string) {
   const page = findBackOfficePage(pageId);
   if (!page || !visibleSections.value.some((section) => section.pages.some((entry) => entry.id === pageId))) return;
   selectedPageId.value = pageId;
+  void nextTick(() => {
+    const pageContent = document.querySelector<HTMLElement>(".back-office-page");
+    if (pageContent) pageContent.scrollTop = 0;
+  });
   if (window.matchMedia("(max-width: 760px)").matches) {
     navigationCollapsed.value = true;
   }
@@ -55,7 +60,7 @@ function selectPage(pageId: string) {
           :title="navigationCollapsed ? 'Expandir navegación' : 'Contraer navegación'"
           @click="navigationCollapsed = !navigationCollapsed"
         >
-          <span aria-hidden="true">{{ navigationCollapsed ? "›" : "‹" }}</span>
+          <span aria-hidden="true">‹</span>
         </button>
       </header>
       <nav id="back-office-module-navigation" aria-label="Módulos de Back Office">
@@ -82,12 +87,37 @@ function selectPage(pageId: string) {
       </nav>
     </aside>
 
+    <button
+      type="button"
+      class="back-office-navigation-scrim"
+      :class="{ open: !navigationCollapsed }"
+      aria-label="Cerrar navegación de Back Office"
+      :aria-hidden="navigationCollapsed"
+      :tabindex="navigationCollapsed ? -1 : 0"
+      @click="navigationCollapsed = true"
+    ></button>
+
     <main class="back-office-page" aria-live="polite">
       <header class="back-office-page-heading">
-        <div>
-          <p>{{ selectedPage.section.label }}</p>
-          <h2>{{ selectedPage.page.label }}</h2>
-          <span>Área de trabajo local</span>
+        <div class="back-office-page-heading-main">
+          <button
+            type="button"
+            class="back-office-mobile-navigation-toggle"
+            :class="{ 'is-open': !navigationCollapsed }"
+            aria-controls="back-office-module-navigation"
+            :aria-expanded="!navigationCollapsed"
+            :aria-label="navigationCollapsed ? 'Abrir módulos de Back Office' : 'Cerrar módulos de Back Office'"
+            @click="navigationCollapsed = !navigationCollapsed"
+          >
+            <span aria-hidden="true">{{ navigationCollapsed ? "☰" : "×" }}</span>
+            Módulos
+          </button>
+          <Transition name="back-office-heading" mode="out-in">
+            <div :key="selectedPage.page.id" class="back-office-page-heading-copy">
+              <p>{{ selectedPage.section.label }}</p>
+              <h2>{{ selectedPage.page.label }}</h2>
+            </div>
+          </Transition>
         </div>
         <span class="back-office-local-badge">
           <i aria-hidden="true"></i>{{ selectedPage.page.id === "loyverse-sync" ? "OAuth · solo lectura" : "Área local" }}
@@ -125,6 +155,7 @@ function selectPage(pageId: string) {
         @configure-loyalty="emit('configureLoyalty')"
         @view-customer-loyalty="emit('viewCustomerLoyalty', $event)"
         @clear-customer-loyalty="emit('clearCustomerLoyalty')"
+        @clear-demo-products="emit('clearDemoProducts')"
         @create-store="emit('createStore')"
         @edit-store="emit('editStore', $event)"
         @archive-store="emit('archiveStore', $event)"
@@ -219,6 +250,11 @@ function selectPage(pageId: string) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  border-color: #dce8e5;
+  border-radius: 15px;
+  background: linear-gradient(180deg, #fff 0%, #fbfdfc 100%);
+  box-shadow: 0 12px 32px rgb(14 60 58 / 8%);
+  transition: transform 240ms cubic-bezier(.2,.7,.2,1), opacity 180ms ease, box-shadow 220ms ease;
 }
 
 .back-office-navigation-heading {
@@ -228,32 +264,50 @@ function selectPage(pageId: string) {
   justify-content: space-between;
   gap: 8px;
   padding: 17px 15px 14px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid #e5efed;
+  background: linear-gradient(125deg, #f0f8f6 0%, #fff 82%);
 }
 
 .back-office-navigation-heading-copy {
   min-width: 0;
-  transition: opacity 140ms ease, visibility 0s;
+  transition: opacity 180ms ease, transform 200ms ease, visibility 0s;
 }
 
 .back-office-navigation-toggle {
-  display: inline-flex;
-  flex: 0 0 34px;
+  display: grid;
+  flex: 0 0 38px;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: #fff;
-  color: var(--muted);
-  font-size: 20px;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border: 1px solid #dce9e5;
+  border-radius: 11px;
+  background: linear-gradient(145deg, #fff, #f4f9f7);
+  color: var(--green-dark);
+  box-shadow: 0 3px 10px rgb(14 94 89 / 8%);
+  font-size: 22px;
   line-height: 1;
+  animation: back-office-toggle-pulse 3.2s ease-in-out infinite;
+  transition: transform 200ms ease, border-color 180ms ease, background 180ms ease, box-shadow 180ms ease;
+}
+
+.back-office-navigation-toggle span {
+  display: block;
+  transition: transform 240ms cubic-bezier(.2,.7,.2,1);
 }
 
 .back-office-navigation-toggle:hover {
-  border-color: var(--green);
-  color: var(--green-dark);
+  transform: translateY(-1px);
+  border-color: #9bcac2;
+  background: #f0f8f6;
+  box-shadow: 0 5px 13px rgb(14 94 89 / 13%);
+}
+
+.back-office-navigation-toggle:focus-visible,
+.back-office-mobile-navigation-toggle:focus-visible {
+  outline: 3px solid rgb(17 118 111 / 24%);
+  outline-offset: 2px;
 }
 
 .back-office-navigation-heading p,
@@ -264,6 +318,7 @@ function selectPage(pageId: string) {
 }
 
 .back-office-navigation-heading p {
+  color: var(--green-dark);
   font-weight: 700;
 }
 
@@ -291,8 +346,9 @@ function selectPage(pageId: string) {
 .back-office-navigation.is-collapsed .back-office-navigation-heading-copy {
   position: absolute;
   opacity: 0;
+  transform: translateX(-5px);
   visibility: hidden;
-  transition: opacity 120ms ease, visibility 0s linear 120ms;
+  transition: opacity 140ms ease, transform 160ms ease, visibility 0s linear 160ms;
 }
 
 .back-office-navigation.is-collapsed nav {
@@ -304,9 +360,20 @@ function selectPage(pageId: string) {
 }
 
 .back-office-navigation.is-collapsed .back-office-navigation-toggle {
-  flex-basis: 38px;
-  width: 38px;
-  height: 38px;
+  transform: rotate(180deg);
+}
+
+.back-office-navigation.is-collapsed .back-office-navigation-toggle:hover {
+  transform: rotate(180deg) translateY(-1px);
+}
+
+.back-office-navigation nav::-webkit-scrollbar {
+  width: 6px;
+}
+
+.back-office-navigation nav::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #c7dcd7;
 }
 
 .back-office-navigation-section {
@@ -316,10 +383,10 @@ function selectPage(pageId: string) {
 .back-office-navigation-section h2 {
   margin: 0;
   padding: 5px 8px;
-  color: var(--muted);
+  color: #788d89;
   font-size: 10px;
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
 }
 
@@ -330,12 +397,12 @@ function selectPage(pageId: string) {
   padding: 8px 10px;
   border: 0;
   border-left: 3px solid transparent;
-  border-radius: 7px;
+  border-radius: 9px;
   background: transparent;
   color: var(--ink);
   text-align: left;
   font-size: 12px;
-  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
 }
 
 .back-office-navigation-links {
@@ -361,18 +428,35 @@ function selectPage(pageId: string) {
 }
 
 .back-office-navigation-link:hover:not(.active) {
-  transform: translateX(2px);
+  transform: translateX(3px);
+  background: #f4f9f7;
 }
 
 .back-office-navigation-link.active {
-  border-left: 2px solid var(--green);
-  box-shadow: inset 3px 0 var(--green);
+  border-left: 3px solid var(--green);
+  background: linear-gradient(100deg, #e5f3f0 0%, #f2f8f6 100%);
+  box-shadow: inset 3px 0 var(--green), 0 2px 8px rgb(14 94 89 / 7%);
   font-weight: 700;
+}
+
+.back-office-navigation-link:focus-visible {
+  outline: 2px solid rgb(17 118 111 / 35%);
+  outline-offset: 1px;
 }
 
 .back-office-page {
   overflow-y: auto;
   padding: clamp(14px, 2.4vw, 26px);
+}
+
+@keyframes back-office-toggle-pulse {
+  0%, 100% {
+    box-shadow: 0 3px 10px rgb(14 94 89 / 8%);
+  }
+
+  50% {
+    box-shadow: 0 0 0 4px rgb(17 118 111 / 7%), 0 6px 16px rgb(14 94 89 / 14%);
+  }
 }
 
 .back-office-page-heading {
@@ -382,31 +466,66 @@ function selectPage(pageId: string) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 16px;
-  padding: 13px 17px;
+  gap: 12px;
+  margin-bottom: 10px;
+  padding: 9px 14px;
   border: 1px solid var(--line);
-  border-left: 4px solid var(--green);
-  border-radius: 10px;
-  background: #fff;
+  border-left: 3px solid var(--green);
+  border-radius: 12px;
+  background: linear-gradient(105deg, #fff 0%, #f5faf8 100%);
   color: var(--ink);
-  box-shadow: 0 2px 8px rgb(20 38 55 / 4%);
+  box-shadow: 0 4px 14px rgb(20 70 65 / 6%);
+  transition: border-color 180ms ease, box-shadow 180ms ease, background 180ms ease;
+}
+
+.back-office-page-heading:hover {
+  border-color: #c7ded9;
+  box-shadow: 0 7px 18px rgb(20 70 65 / 9%);
+}
+
+.back-office-page-heading-main {
+  display: grid;
+  min-width: 0;
+  align-items: center;
+}
+
+.back-office-page-heading-copy {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
 }
 
 .back-office-page-heading p {
-  margin-bottom: 3px;
   color: var(--green-dark);
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
 }
 
 .back-office-page-heading h2 {
-  margin: 0 0 2px;
+  overflow: hidden;
+  margin: 0;
   font-family: "Manrope", sans-serif;
-  font-size: clamp(17px, 2vw, 20px);
+  font-size: clamp(16px, 1.8vw, 19px);
   color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.back-office-heading-enter-active,
+.back-office-heading-leave-active {
+  transition: opacity 150ms ease, transform 180ms ease;
+}
+
+.back-office-heading-enter-from {
+  opacity: 0;
+  transform: translateY(5px);
+}
+
+.back-office-heading-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .back-office-page-heading span {
@@ -418,12 +537,12 @@ function selectPage(pageId: string) {
   flex: 0 0 auto;
   align-items: center;
   gap: 6px;
-  padding: 6px 9px;
+  padding: 5px 8px;
   border: 1px solid #cce5e1;
   border-radius: 999px;
   background: var(--green-light);
   color: var(--green-dark);
-  font-size: 11px;
+  font-size: 10px;
 }
 
 .back-office-local-badge i {
@@ -431,6 +550,37 @@ function selectPage(pageId: string) {
   height: 7px;
   border-radius: 50%;
   background: var(--green);
+  animation: back-office-local-status-pulse 2.8s ease-in-out infinite;
+}
+
+@keyframes back-office-local-status-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgb(17 118 111 / 0%);
+  }
+
+  50% {
+    box-shadow: 0 0 0 4px rgb(17 118 111 / 12%);
+  }
+}
+
+.back-office-mobile-navigation-toggle {
+  display: none;
+  transition: transform 180ms ease, background-color 180ms ease, border-color 180ms ease;
+}
+
+.back-office-navigation-scrim {
+  display: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 200ms ease, visibility 0s linear 200ms;
+}
+
+.back-office-navigation-scrim.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 200ms ease;
 }
 
 .back-office-safety-note {
@@ -474,7 +624,11 @@ function selectPage(pageId: string) {
   }
 
   .back-office-page {
+    height: 100%;
+    min-height: 0;
     padding: clamp(12px, 2.4vw, 22px);
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
   }
 
   .back-office-local-badge {
@@ -484,14 +638,45 @@ function selectPage(pageId: string) {
 
 @media (max-width: 760px) {
   .back-office-view {
+    position: relative;
+    display: block;
     height: calc(100vh - 58px);
     height: calc(100dvh - 58px);
-    gap: 8px;
     padding: 8px;
   }
 
   .back-office-navigation {
+    position: absolute;
+    z-index: 20;
+    top: 8px;
+    bottom: 8px;
+    left: 8px;
+    width: min(320px, calc(100vw - 48px));
     min-width: 0;
+    box-shadow: 0 18px 48px rgb(20 38 55 / 18%);
+    transform: translateX(0);
+    opacity: 1;
+    visibility: visible;
+    transition: transform 240ms cubic-bezier(.2,.7,.2,1), opacity 180ms ease, visibility 0s;
+  }
+
+  .back-office-navigation.is-collapsed {
+    transform: translateX(calc(-100% - 16px));
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: transform 240ms cubic-bezier(.2,.7,.2,1), opacity 180ms ease, visibility 0s linear 240ms;
+  }
+
+  .back-office-navigation-scrim {
+    position: absolute;
+    z-index: 19;
+    display: block;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: rgb(18 29 24 / 34%);
   }
 
   .back-office-navigation-heading {
@@ -505,12 +690,51 @@ function selectPage(pageId: string) {
   }
 
   .back-office-page-heading {
+    align-items: center;
     gap: 8px;
-    padding: 9px 10px;
+    margin-bottom: 8px;
+    padding: 8px 10px;
+  }
+
+  .back-office-page-heading-main {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 9px;
+    min-width: 0;
   }
 
   .back-office-page-heading h2 {
-    font-size: clamp(16px, 4.5vw, 19px);
+    font-size: clamp(15px, 4vw, 18px);
+  }
+
+  .back-office-mobile-navigation-toggle {
+    display: inline-flex;
+    min-height: 36px;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #f7faf8;
+    color: var(--green-dark);
+    font-size: 12px;
+    font-weight: 700;
+    animation: back-office-toggle-pulse 3.2s ease-in-out infinite;
+  }
+
+  .back-office-mobile-navigation-toggle:hover {
+    transform: translateY(-1px);
+    border-color: #b8d5cf;
+    background: #eef7f5;
+  }
+
+  .back-office-mobile-navigation-toggle span {
+    color: var(--green);
+    font-size: 15px;
+    transition: transform 180ms ease;
+  }
+
+  .back-office-local-badge {
+    margin-top: 2px;
   }
 
   .back-office-safety-note {
@@ -520,12 +744,6 @@ function selectPage(pageId: string) {
 }
 
 @media (max-width: 480px) {
-  .back-office-view {
-    grid-template-columns: minmax(124px, 36vw) minmax(0, 1fr);
-    gap: 6px;
-    padding: 6px;
-  }
-
   .back-office-navigation-heading {
     padding-right: 7px;
     padding-left: 7px;
@@ -549,7 +767,17 @@ function selectPage(pageId: string) {
     font-size: 10px;
     overflow-wrap: anywhere;
   }
+
+  .back-office-page {
+    padding: 8px;
+  }
+
+  .back-office-local-badge {
+    display: none;
+  }
 }
+
+
 
 .back-office-view.is-navigation-collapsed {
   grid-template-columns: 56px minmax(0, 1fr);
@@ -565,8 +793,29 @@ function selectPage(pageId: string) {
   .back-office-navigation nav,
   .back-office-navigation-link,
   .backoffice-nav-enter-active,
-  .backoffice-nav-appear-active {
+  .backoffice-nav-appear-active,
+  .back-office-heading-enter-active,
+  .back-office-heading-leave-active,
+  .back-office-page-heading {
     transition: none;
+  }
+
+  .back-office-navigation-toggle,
+  .back-office-navigation-toggle span,
+  .back-office-mobile-navigation-toggle,
+  .back-office-mobile-navigation-toggle span,
+  .back-office-navigation,
+  .back-office-navigation-scrim {
+    transition: none;
+  }
+
+  .back-office-navigation-toggle,
+  .back-office-mobile-navigation-toggle {
+    animation: none;
+  }
+
+  .back-office-local-badge i {
+    animation: none;
   }
 }
 </style>

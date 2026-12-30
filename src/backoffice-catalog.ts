@@ -80,6 +80,7 @@ export const backOfficeSections: readonly BackOfficeSection[] = [
     label: "Configuración",
     pages: [
       { id: "features", label: "Funciones" },
+      { id: "demo-products", label: "Productos de prueba" },
       { id: "payment-methods", label: "Métodos de pago" },
       { id: "loyalty", label: "Lealtad" },
       { id: "settings-taxes", label: "Impuestos" },

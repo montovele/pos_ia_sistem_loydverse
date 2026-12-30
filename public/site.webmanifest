@@ -1,0 +1,17 @@
+{
+  "name": "dinamicStation",
+  "short_name": "dinamicStation",
+  "lang": "es-MX",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#4e8f3d",
+  "background_color": "#f4f7ef",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -128,9 +128,13 @@ test("XLSX is a real workbook with typed numeric cells and no narrative rows", a
   });
   const files = unzipSync(workbook);
   const sheet = strFromU8(files["xl/worksheets/sheet1.xml"]);
+  const styles = strFromU8(files["xl/styles.xml"]);
   assert.match(strFromU8(files["xl/workbook.xml"]), /sheet name="Datos"/);
-  assert.match(sheet, /<row r="1"><c r="A1" t="inlineStr">.*sucursal.*<\/c>/);
+  assert.match(sheet, /<row r="1" ht="26" customHeight="1"><c r="A1" s="1" t="inlineStr">.*sucursal.*<\/c>/);
   assert.match(sheet, /<c r="G2"><v>7200<\/v><\/c>/);
+  assert.match(sheet, /<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"\/>/);
+  assert.match(sheet, /<autoFilter ref="A1:G2"\/>/);
+  assert.match(styles, /<cellXfs count="2">.*<xf numFmtId="0" fontId="1" fillId="2"/);
   assert.equal((sheet.match(/<row r="/g) || []).length, 2);
   assert.doesNotMatch(sheet, /explicación extensa|HYPERLINK|<f>/);
 });

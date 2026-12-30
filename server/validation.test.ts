@@ -112,6 +112,41 @@ test("currency conversion updates fixed discount amounts but preserves percentag
   }
 });
 
+test("currency conversion is limited to the requested account or legacy catalog", () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    database.exec(`
+      CREATE TABLE products(id INTEGER PRIMARY KEY,price REAL,account_id INTEGER);
+      CREATE TABLE product_variants(id INTEGER PRIMARY KEY,product_id INTEGER,price_adjustment REAL);
+      CREATE TABLE modifier_groups(id INTEGER PRIMARY KEY,account_id INTEGER);
+      CREATE TABLE modifier_options(id INTEGER PRIMARY KEY,group_id INTEGER,price_adjustment REAL);
+      CREATE TABLE discounts(
+        id INTEGER PRIMARY KEY,discount_type TEXT,value REAL,updated_at TEXT,account_id INTEGER
+      );
+      INSERT INTO products VALUES(1,10,1),(2,20,2),(3,30,NULL);
+      INSERT INTO product_variants VALUES(1,1,1),(2,2,2),(3,3,3);
+      INSERT INTO modifier_groups VALUES(1,1),(2,2),(3,NULL);
+      INSERT INTO modifier_options VALUES(1,1,1),(2,2,2),(3,3,3);
+      INSERT INTO discounts VALUES(1,'amount',10,'old',1),(2,'amount',20,'old',2),(3,'amount',30,'old',NULL);
+    `);
+
+    assert.deepEqual(convertCatalogPrices(database, 2, "account-update", 1), {
+      products: 1, variants: 1, modifiers: 1, discounts: 1
+    });
+    assert.deepEqual(convertCatalogPrices(database, 2, "legacy-update", null), {
+      products: 1, variants: 1, modifiers: 1, discounts: 1
+    });
+    assert.deepEqual((database.prepare("SELECT price FROM products ORDER BY id").all() as Array<{ price: number }>)
+      .map((row) => row.price), [20, 20, 60]);
+    assert.deepEqual((database.prepare("SELECT price_adjustment AS price FROM product_variants ORDER BY id").all() as Array<{ price: number }>)
+      .map((row) => row.price), [2, 2, 6]);
+    assert.deepEqual((database.prepare("SELECT value FROM discounts ORDER BY id").all() as Array<{ value: number }>)
+      .map((row) => row.value), [20, 20, 60]);
+  } finally {
+    database.close();
+  }
+});
+
 test("office queries can compare assigned branches but reject unassigned branches", () => {
   const sources = [
     { integration_id: "pos", operation_id: "sales-daily", params: { date: "2026-03-10", store_id: "SUC001" } },
@@ -283,12 +318,12 @@ test("modifier groups validate store availability and unique priced options", ()
   assert.equal(validateModifierGroupInput({ ...input, availableInAllStores: true }, [1, 2]).ok, true);
 });
 
-test("employee creation requires valid identity, role and password", () => {
+test("employee password is unrestricted but requires at least four characters", () => {
   assert.equal(validateEmployeeInput({
     name: "Sam Lee",
     username: "sam.lee",
     role: "cashier",
-    password: "correct-horse"
+    password: "A 1!"
   }, true).ok, true);
 
   assert.equal(validateEmployeeInput({
@@ -301,7 +336,13 @@ test("employee creation requires valid identity, role and password", () => {
     name: "Sam Lee",
     username: "sam.lee",
     role: "cashier",
-    password: "short"
+    password: "abc"
+  }, true).ok, false);
+  assert.equal(validateEmployeeInput({
+    name: "Sam Lee",
+    username: "sam.lee",
+    role: "cashier",
+    password: "   "
   }, true).ok, false);
 });
 
@@ -325,6 +366,37 @@ test("employee updates may omit a password but reject invalid active status", ()
     username: "sam.lee",
     role: "manager",
     active: 0
+  }, false).ok, false);
+
+  assert.equal(validateEmployeeInput({
+    name: "Sam Lee",
+    username: "sam.lee",
+    role: "manager",
+    password: "A 1!"
+  }, false).ok, true);
+  assert.equal(validateEmployeeInput({
+    name: "Sam Lee",
+    username: "sam.lee",
+    role: "manager",
+    password: "abc"
+  }, false).ok, false);
+});
+
+test("employee recovery email is optional and normalized when provided", () => {
+  const valid = validateEmployeeInput({
+    name: "Sam Lee",
+    username: "sam.lee",
+    email: "  Sam.Lee@Example.com ",
+    role: "manager"
+  }, false);
+  assert.equal(valid.ok, true);
+  if (valid.ok) assert.equal(valid.value.email, "sam.lee@example.com");
+
+  assert.equal(validateEmployeeInput({
+    name: "Sam Lee",
+    username: "sam.lee",
+    email: "not-an-email",
+    role: "manager"
   }, false).ok, false);
 });
 

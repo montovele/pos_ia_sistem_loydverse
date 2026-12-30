@@ -36,7 +36,7 @@ export interface AiAnalysisExportRecord {
 function csvCell(value: string | number) {
   if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
   const text = String(value);
-  const safeText = typeof value === "string" && /^[=+\-@]/.test(text) ? `'${text}` : text;
+  const safeText = typeof value === "string" && /^[\s]*[=+\-@]/.test(text) ? `'${text}` : text;
   return `"${safeText.replace(/"/g, '""')}"`;
 }
 
@@ -191,15 +191,22 @@ export function createAiAnalysisXlsx(record: AiAnalysisExportRecord) {
     throw new Error("No hay datos estructurados exportables. Genera un análisis con tablas, indicadores o viñetas con datos.");
   }
   const table = structuredTable(rows);
+  const columnCount = table[0].length;
+  const lastColumn = spreadsheetColumnName(columnCount - 1);
+  const columnDefinitions = table[0].map((_, columnIndex) => {
+    const width = Math.min(42, Math.max(12, ...table.map((row) => String(row[columnIndex] ?? "").length + 2)));
+    return `<col min="${columnIndex + 1}" max="${columnIndex + 1}" width="${width}" customWidth="1"/>`;
+  }).join("");
   const sheetRows = table.map((row, rowIndex) => {
     const cells = row.map((value, columnIndex) => {
       const reference = `${spreadsheetColumnName(columnIndex)}${rowIndex + 1}`;
+      const style = rowIndex === 0 ? ' s="1"' : "";
       if (typeof value === "number" && Number.isFinite(value)) {
-        return `<c r="${reference}"><v>${value}</v></c>`;
+        return `<c r="${reference}"${style}><v>${value}</v></c>`;
       }
-      return `<c r="${reference}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(String(value))}</t></is></c>`;
+      return `<c r="${reference}"${style} t="inlineStr"><is><t xml:space="preserve">${escapeXml(String(value))}</t></is></c>`;
     }).join("");
-    return `<row r="${rowIndex + 1}">${cells}</row>`;
+    return `<row r="${rowIndex + 1}"${rowIndex === 0 ? ' ht="26" customHeight="1"' : ""}>${cells}</row>`;
   }).join("");
   const files = {
     "[Content_Types].xml": strToU8(
@@ -209,6 +216,7 @@ export function createAiAnalysisXlsx(record: AiAnalysisExportRecord) {
       '<Default Extension="xml" ContentType="application/xml"/>' +
       '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
       '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
       '</Types>'
     ),
     "_rels/.rels": strToU8(
@@ -227,12 +235,26 @@ export function createAiAnalysisXlsx(record: AiAnalysisExportRecord) {
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
       '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
       '</Relationships>'
     ),
     "xl/worksheets/sheet1.xml": strToU8(
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
       '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-      `<sheetData>${sheetRows}</sheetData></worksheet>`
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      `<cols>${columnDefinitions}</cols><sheetData>${sheetRows}</sheetData>` +
+      `<autoFilter ref="A1:${lastColumn}${table.length}"/></worksheet>`
+    ),
+    "xl/styles.xml": strToU8(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Calibri"/></font></fonts>' +
+      '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF3F6B43"/><bgColor indexed="64"/></patternFill></fill></fills>' +
+      '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFD7E1D5"/></left><right style="thin"><color rgb="FFD7E1D5"/></right><top style="thin"><color rgb="FFD7E1D5"/></top><bottom style="thin"><color rgb="FFD7E1D5"/></bottom><diagonal/></border></borders>' +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf></cellXfs>' +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+      '</styleSheet>'
     )
   };
   return zipSync(files);

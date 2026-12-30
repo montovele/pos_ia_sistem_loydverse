@@ -30,6 +30,10 @@ export type CustomAccessRoleInput = {
   permissions: ActionPermission[];
 };
 
+export function organizationAdminPermissions(): ActionPermission[] {
+  return actionPermissions.map(({ id }) => id);
+}
+
 const managerDefaults: readonly ActionPermission[] = [
   "process_sales",
   "save_open_tickets",

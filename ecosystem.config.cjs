@@ -12,7 +12,11 @@ module.exports = {
       watch: false,
       env: {
         NODE_ENV: "production",
-        PORT: "4174"
+        PORT: "4081",
+        POS_ALLOW_SQLITE_PRODUCTION: "true",
+        POS_COOKIE_SECURE: "true",
+        POS_CORS_ORIGINS: "https://posdinamic.ssaxxon.com",
+        FRONTEND_URL: "https://posdinamic.ssaxxon.com"
       }
     }
   ]

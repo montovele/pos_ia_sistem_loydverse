@@ -6,6 +6,12 @@ En **Back Office → Configuración → Funciones** se resumen las capacidades l
 
 Los errores de ejecución de la aplicación (Vue/JavaScript, avisos de error nativos y fallos de carga o impresión en Android) se envían al servidor cuando existe una sesión autenticada. Los reportes pendientes se conservan localmente y se reintentan al recuperar la conexión o la sesión. Los administradores pueden revisarlos en **Back Office → Logs → Errores de la app**. Se sanean credenciales, no se adjuntan recibos ni payloads de ventas y los logs se conservan hasta 90 días.
 
+## Planes y facturación SaaS
+
+Cuando una función no está incluida en el plan, se muestra un aviso global con acceso a **Planes y facturación**; el aviso se cierra automáticamente. Los administradores de organización pueden abrir el Stripe Billing Portal desde esa vista. Configura Billing Portal en Stripe para permitir los cambios de suscripción que quieras ofrecer y define `STRIPE_SECRET_KEY` y `FRONTEND_URL` en el servidor. El portal requiere una suscripción vinculada a un cliente de Stripe; las pruebas locales sin cliente de Stripe no pueden abrirlo.
+
+Las cuentas nuevas reciben 11 productos de prueba con existencias para explorar el POS y el Back Office; al iniciar la prueba de 14 días también se aprovisiona el catálogo si aún no existe. Cuando se cargue el catálogo real, un administrador puede retirarlos en **Back Office → Configuración → Productos de prueba**. La acción requiere confirmación, afecta únicamente los productos demo de esa cuenta y conserva ventas e historial.
+
 ## Producciones
 
 En **Back Office → Administración de inventario → Producciones** se administran recetas locales y se registran operaciones de producción o desmontaje, cada una con hasta 100 artículos distintos. La producción consume ingredientes y suma productos terminados; el desmontaje consume un producto terminado y devuelve los componentes definidos por su receta. Cada operación y sus movimientos de inventario se guardan atómicamente. El historial incluye búsqueda por número, artículo o nota; filtros por sucursal, estado y tipo; paginación; detalle de artículos, SKU, movimientos y costos estimados; exportación CSV; impresión o guardado en PDF; duplicado de operaciones e impresión de etiquetas. Los SKU se guardan como snapshot en operaciones nuevas; los registros históricos previos conservan el SKU vacío cuando no se puede recuperar el valor de forma fiable. El costo unitario del producto terminado se estima con los últimos costos de recepción conocidos de sus ingredientes en esa sucursal y se conserva como snapshot; no es una valoración contable. Las reversiones solo se permiten cuando se conserva el desglose original y hay existencias suficientes para restaurar el inventario.
@@ -117,6 +123,14 @@ POS_COOKIE_SECURE=true
 POS_CORS_ORIGINS=https://pos.example.com
 NODE_ENV=production
 ```
+
+### Recuperación de acceso por correo
+
+`MailEngine` se ejecuta como módulo interno del servidor POS; no requiere iniciar ni desplegar un backend aparte. Para enviar los códigos, configura `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` y `SMTP_PASS` en el `.env` de la raíz, tomando los nombres de `.env.example`. `SMTP_FROM` es opcional y, si falta, se usa `SMTP_USER` como remitente. Sin la configuración SMTP, la solicitud devuelve un aviso de servicio no configurado y no consulta cuentas. No guardes estas credenciales en el frontend ni las publiques.
+
+La página pública permite solicitar el alta de una organización SaaS. El usuario verifica el correo con un código antes de crear la cuenta propietaria y su primera sucursal; después inicia sesión automáticamente. Para cuentas ya existentes, **Verificar mi correo** permite confirmar el correo ingresado por un administrador. Cambiar el correo de un empleado reinicia su estado de verificación. Los códigos duran 10 minutos, tienen un máximo de cinco intentos y las solicitudes de reenvío están limitadas. Si una cuenta tiene varias sucursales asignadas, se elige una después de validar usuario y contraseña.
+
+El flujo de recuperación solicita usuario y correo, envía un código de un solo uso y, al cambiar la contraseña, revoca las sesiones existentes. Las solicitudes responden con un mensaje genérico para no revelar si una cuenta existe. Endpoints públicos: `POST /api/auth/register`, `/api/auth/register/resend`, `/api/auth/register/verify`, `/api/auth/email-verification/request`, `/api/auth/email-verification/confirm`, `/api/auth/recovery/request` y `/api/auth/recovery/reset`.
 
 ### Moneda del sistema
 
@@ -309,20 +323,32 @@ npm run db:verify:postgres
 npm run db:backup:postgres
 ```
 
-`db:backup` crea una copia de `server\pos.sqlite`. `db:migrate:postgres` crea el esquema y copia
-las filas faltantes sin sobrescribir datos en PostgreSQL, luego compara los conteos por tabla.
+`db:backup` genera y valida una copia consistente de `server\pos.sqlite` mediante la API de
+respaldo en línea de SQLite, incluida la información pendiente en WAL. `db:migrate:postgres` crea
+el esquema y copia las filas faltantes sin sobrescribir datos en PostgreSQL, luego compara los conteos por tabla.
 La migración versionada `005-customer-profiles` agrega los campos extendidos de clientes y su índice
 de códigos activos sin alterar la migración base.
 `db:verify:postgres` valida que SQLite y PostgreSQL conservan el mismo número de filas por tabla. `db:backup:postgres` y
 `db:restore:postgres` usan el contenedor local `lloydverse-postgres`.
 
-Para restaurar una copia SQLite después de detener Express:
+La restauración SQLite primero valida el respaldo sin modificar la base destino:
 
 ```powershell
 npm run db:restore:sqlite -- ".\server\backups\pos-2026-11-26T00-25-53-350Z.sqlite"
 ```
 
-El archivo debe pasar `PRAGMA integrity_check` antes de reemplazar `server\pos.sqlite`.
+Para aplicarla, detén Express y cualquier proceso que use la base, confirma la restauración de forma
+explícita y ejecuta:
+
+```powershell
+$env:POS_RESTORE_CONFIRM = "replace-pos-database"
+npm run db:restore:sqlite -- ".\server\backups\pos-2026-11-26T00-25-53-350Z.sqlite" --apply
+Remove-Item Env:POS_RESTORE_CONFIRM
+```
+
+El respaldo debe pasar `PRAGMA integrity_check`. Antes de aplicarlo, el script conserva y valida
+una copia de recuperación de la base destino en `server\backups`; si la copia restaurada no supera
+la validación, intenta recuperar automáticamente ese respaldo anterior.
 
 ### Restaurar un respaldo PostgreSQL
 
@@ -459,15 +485,37 @@ pm2 logs lloydverse-pos
 pm2 save
 ```
 
-El servidor escucha en `127.0.0.1:4174`; publica el acceso externo mediante un proxy o túnel
-HTTPS, no exponiendo directamente el puerto. `pm2 save` guarda la lista de procesos, pero PM2
-no instala por sí solo un servicio de inicio de Windows: configura el Programador de tareas
-para ejecutar `pm2 resurrect` al iniciar sesión con la misma cuenta Windows que ejecutó `pm2 save`.
+Para el virtual host `posdinamic.ssaxxon.com` del Nginx de producción, PM2 escucha en
+`127.0.0.1:4081`, que debe coincidir con el destino de `proxy_pass` para `/api/`; Nginx sirve el
+frontend desde `dist` y termina HTTPS. La configuración activa cookies seguras, `FRONTEND_URL`
+y el origin `https://posdinamic.ssaxxon.com`. No expongas directamente el puerto. `pm2 save` guarda la
+lista de procesos, pero PM2 no instala por sí solo un servicio de inicio de Windows: configura
+el Programador de tareas para ejecutar `pm2 resurrect` al iniciar sesión con la misma cuenta
+Windows que ejecutó `pm2 save`.
 
-El servidor de este sistema usa SQLite. Como la configuración inicia en modo producción,
-agrega `POS_ALLOW_SQLITE_PRODUCTION=true` a `.env` únicamente después de validar los respaldos
-y la recuperación; de lo contrario, Express se detendrá al iniciar. No guardes secretos en el
-archivo de configuración de PM2.
+#### Despliegue después de sincronizar cambios
+
+En el VPS, sincroniza el commit a `main` y ejecuta desde la raíz:
+
+```powershell
+.\scripts\deploy-vps.ps1
+```
+
+El script exige un árbol Git limpio, Node.js 22.13 o superior, PM2 y configuración de Stripe Live
+en el `.env` **local al VPS**. Comprueba dominio, puerto, HTTPS y la Price personalizada de Enterprise
+sin imprimir valores secretos. Starter, Professional y Business crean su Price recurrente al primer
+checkout desde el importe del plan; sus variables `STRIPE_PRICE_*` son overrides opcionales. Crea y valida un respaldo SQLite, ensaya la restauración en modo dry-run, instala
+dependencias, ejecuta pruebas y TypeScript, construye `dist`, reinicia PM2 y comprueba
+`/api/health`. El endpoint de webhook que debe configurarse en Stripe es
+`https://posdinamic.ssaxxon.com/api/stripe/subscriptions/webhook`, con eventos
+`checkout.session.completed`, `customer.subscription.created`,
+`customer.subscription.updated` y `customer.subscription.deleted`.
+
+La sincronización **no copia** `.env` ni `server\pos.sqlite`: los secretos y los datos operativos
+permanecen en el VPS. `POS_DATABASE_URL` no cambia el motor de Express; este despliegue conserva
+SQLite y aplica las migraciones de la aplicación al arrancar. La configuración PM2 habilita
+explícitamente SQLite en producción, por lo que conserva los respaldos fuera del VPS y ejecuta el
+ensayo de restauración antes de cada reinicio. No expongas directamente el puerto.
 
 ## Uso del POS
 
@@ -612,9 +660,9 @@ La sección `Stores` muestra las tiendas registradas. Los datos iniciales incluy
 
 La administración de empleados en Back Office requiere el permiso `manage_employees`. Los administradores pueden consultar todas las cuentas; los gerentes solo pueden administrar cajeros asignados exclusivamente a su sucursal. La lista permite buscar por nombre, usuario, rol y sucursal; filtrar por rol, estado y, para administradores, sucursal; y paginar los resultados. Desde cada fila se puede editar o activar/desactivar la cuenta; también se pueden seleccionar los empleados de la página actual para cambiar su estado en lote. El servidor valida el alcance de cada cuenta, aplica el lote en una transacción, conserva al menos un administrador activo y revoca las sesiones al desactivar cuentas.
 
-La vista muestra nombre, usuario de inicio de sesión, perfil de acceso, estado y sucursales autorizadas. El modelo local no almacena correo ni teléfono de contacto como campos separados. Al editar una cuenta no se expone la contraseña ni el PIN almacenado.
+La vista muestra nombre, usuario de inicio de sesión, perfil de acceso, estado y sucursales autorizadas. Se puede registrar un correo opcional para recuperación; el estado de verificación se muestra al editar la cuenta. Al editarla no se expone la contraseña ni el PIN almacenado.
 
-Los administradores y gerentes pueden configurar para cada cajero un **PIN de acceso al POS** independiente del PIN de descuentos, y deshabilitarlo desde la ficha del empleado. En el inicio de sesión, **Acceso rápido POS** muestra únicamente cajeros activos con ese PIN asignados a la sucursal elegida y ofrece un teclado numérico táctil para ingresarlo. Si el cajero aún no tiene un turno abierto, el sistema lo lleva a la apertura de caja; al abrirlo, continúa directamente a ventas. Desde el espacio POS se mantienen disponibles ventas, tickets y turnos, incluidos movimientos de efectivo y cierre/conciliación, con una navegación compacta; Back Office queda fuera de la navegación. En la búsqueda de artículos se puede usar el nombre o SKU, y pulsar Enter agrega la coincidencia única; esto también permite usar lectores de códigos que envían Enter al terminar. El ingreso abre una sesión de ocho horas. Se conservan los permisos de la cuenta y el modo PIN no concede permisos adicionales. Cinco intentos incorrectos bloquean temporalmente nuevos intentos. El acceso habitual con usuario y contraseña permanece disponible.
+Los administradores y gerentes pueden configurar para cada cajero un **PIN de acceso al POS** independiente del PIN de descuentos, y deshabilitarlo desde la ficha del empleado. **Acceso rápido POS** solicita el nombre de usuario y el PIN en un teclado numérico táctil; solo después de validarlos, permite elegir entre las sucursales autorizadas de ese usuario. No publica listas de sucursales ni nombres de cajeros antes de autenticar, lo que evita exponer datos entre organizaciones SaaS. Si el cajero aún no tiene un turno abierto, el sistema lo lleva a la apertura de caja; al abrirlo, continúa directamente a ventas. Desde el espacio POS se mantienen disponibles ventas, tickets y turnos, incluidos movimientos de efectivo y cierre/conciliación, con una navegación compacta; Back Office queda fuera de la navegación. En la búsqueda de artículos se puede usar el nombre o SKU, y pulsar Enter agrega la coincidencia única; esto también permite usar lectores de códigos que envían Enter al terminar. El ingreso abre una sesión de ocho horas. Se conservan los permisos de la cuenta y el modo PIN no concede permisos adicionales. Cinco intentos incorrectos bloquean temporalmente nuevos intentos. El acceso habitual con usuario y contraseña permanece disponible.
 
 Al cerrar un turno, el efectivo contado se concilia contra fondo inicial, cobros y reembolsos en efectivo, entradas y salidas; si existe diferencia, el sistema exige registrar un motivo antes de cerrar. La pantalla conserva un comprobante imprimible de apertura o cierre (el diálogo de impresión permite guardarlo como PDF). En **Back Office → Informes → Caja**, el detalle incluye métodos de pago, reembolsos, movimientos y motivo del descuadre; se puede imprimir/guardar el detalle como PDF y exportar el periodo completo a CSV. La importación de documentos externos de caja no está habilitada.
 

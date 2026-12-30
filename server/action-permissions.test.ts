@@ -4,6 +4,7 @@ import {
   actionPermissions,
   defaultActionPermissions,
   filterPermissionsByWorkspace,
+  organizationAdminPermissions,
   resolveCustomAccessRolePermissions,
   validateCustomAccessRoleInput,
   validateRolePermissions,
@@ -17,6 +18,14 @@ test("default action permissions preserve sales access but limit cashiers", () =
   assert.ok(!cashier.includes("manage_inventory"));
   assert.ok(!cashier.includes("refund_sales"));
   assert.ok(defaultActionPermissions("manager").includes("manage_inventory"));
+});
+
+test("organization admins receive the full application permission set", () => {
+  const permissions = organizationAdminPermissions();
+  assert.ok(permissions.includes("manage_inventory"));
+  assert.ok(permissions.includes("manage_recipes"));
+  assert.ok(permissions.includes("save_open_tickets"));
+  assert.deepEqual(permissions, actionPermissions.map(({ id }) => id));
 });
 
 test("role permission validation rejects unknown and duplicate actions", () => {

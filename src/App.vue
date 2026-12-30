@@ -11,6 +11,8 @@ import defaultProductArt from "./assets/product-defaults/default.svg";
 import { productArtworkForCategory } from "./product-art";
 import { reportHandledApplicationError } from "./app-error-logger";
 import { canOpenView } from "./ai-availability";
+import { saasFeatureNoticeAppliesToView } from "./saas-feature-notice";
+import { downloadBlob } from "./export-utils";
 import { filterPosProducts, resolvePosSearchResult } from "./pos-catalog-utils";
 import { convertCurrencyAmount, currencyMultiplier } from "./pos-currency-utils";
 import {
@@ -18,9 +20,9 @@ import {
   calculateRefundTotals,
   validateRefundPaymentAllocations
 } from "./sales-refund-utils";
-import { defaultLoginStoreId } from "./store-utils";
 import { parseManagedModifierGroups } from "./modifier-utils";
 import type { ManagedModifierGroup } from "./modifier-utils";
+import { demoCatalogItems } from "../server/demo-catalog";
 import { loyaltyDiscountForPoints, maximumLoyaltyRedeemPoints } from "../server/loyalty-utils";
 import { taxAmountForPrice } from "../server/tax-settings-utils";
 import QRCode from "qrcode";
@@ -90,26 +92,15 @@ import {
   type AiAnalysisExportRecord
 } from "./ai-analysis-export";
 
-const fallbackProducts: Product[] = [
-  { id: 1, name: "Espresso", price: 2.5, category: "Coffee", color1: "#d8c2ad", color2: "#9d7356", stock: 42 },
-  { id: 2, name: "Americano", price: 3.25, category: "Coffee", color1: "#ded0bf", color2: "#9a7a60", stock: 38 },
-  { id: 3, name: "Cappuccino", price: 4, category: "Coffee", color1: "#eee3d4", color2: "#b89a7c", stock: 30 },
-  { id: 4, name: "Latte", price: 4.5, category: "Coffee", color1: "#eddfc9", color2: "#b7a079", stock: 27 },
-  { id: 5, name: "Iced Coffee", price: 4.25, category: "Cold Drinks", color1: "#cbdce2", color2: "#7e9da7", stock: 24 },
-  { id: 6, name: "Iced Tea", price: 3.5, category: "Cold Drinks", color1: "#e9d9b4", color2: "#c69b54", stock: 35 },
-  { id: 7, name: "Orange Juice", price: 4, category: "Cold Drinks", color1: "#f5c47e", color2: "#dc8a3a", stock: 20 },
-  { id: 8, name: "Sparkling Water", price: 2.75, category: "Cold Drinks", color1: "#d4edf0", color2: "#91bdc4", stock: 50 },
-  { id: 9, name: "Croissant", price: 3.75, category: "Food", color1: "#edc88d", color2: "#b67d3e", stock: 18 },
-  { id: 10, name: "Avocado Toast", price: 7.5, category: "Food", color1: "#bcd1a3", color2: "#708c50", stock: 16 },
-  { id: 11, name: "Chicken Sandwich", price: 8.25, category: "Food", color1: "#dfc4a3", color2: "#a77d55", stock: 14 },
-  { id: 12, name: "Bagel", price: 3.25, category: "Food", color1: "#dab58d", color2: "#a66e3c", stock: 22 },
-  { id: 13, name: "Cheesecake", price: 5.5, category: "Desserts", color1: "#e9dcc0", color2: "#bd9c70", stock: 12 },
-  { id: 14, name: "Chocolate Cake", price: 5.75, category: "Desserts", color1: "#bda799", color2: "#73584c", stock: 10 },
-  { id: 15, name: "Muffin", price: 3.5, category: "Desserts", color1: "#d4b58c", color2: "#9d7045", stock: 19 },
-  { id: 16, name: "Cookie", price: 2.25, category: "Desserts", color1: "#d9b98a", color2: "#986338", stock: 40 }
-];
+const fallbackProducts: Product[] = demoCatalogItems.map((item, index) => ({
+  ...item,
+  id: index + 1,
+  isDemo: true
+}));
 
 const products = ref<Product[]>(fallbackProducts);
+const demoProductsActionLoading = ref(false);
+const demoProductsActionError = ref("");
 function productInputUnits(productId: number) {
   const product = products.value.find((entry) => entry.id === productId);
   const baseUnit = getMeasurementUnit(product?.unitCode || "piece");
@@ -225,6 +216,7 @@ const paymentMethodOptions = computed(() => {
 const enabledPaymentMethodOptions = computed(() => paymentMethodOptions.value);
 const cashReceived = ref<number | null>(null);
 const splitPayments = ref<CheckoutPayment[]>([]);
+const splitPaymentOptionsOpen = ref(false);
 const taxRate = ref(0.08);
 const taxSettingsState = ref<BackOfficeTaxSettingsState>({
   rate: 0.08,
@@ -264,16 +256,33 @@ let receiptSettingsRequestSequence = 0;
 const receiptQrDataUrl = ref("");
 const toast = ref("");
 const toastTimer = ref<number | null>(null);
+const saasFeatureNoticeOpen = ref(false);
+const saasFeatureNoticeMessage = ref("La función solicitada no está incluida en el plan de esta organización.");
+let saasFeatureNoticeTimer: number | null = null;
+let originalWindowFetch: typeof window.fetch | null = null;
 const sales = ref<Sale[]>([]);
 const receiptToPrint = ref<Sale | null>(null);
 const kitchenPrintMode = ref(false);
 const kitchenPrintDestination = ref("");
-const activeView = ref<"pos"|"items"|"inventory-import"|"purchasing"|"receipts"|"stores"|"customers"|"employees"|"reports"|"integrations"|"backoffice-ai"|"shifts"|"backups"|"settings"|"forecasts"|"print-downloads"|"back-office">("pos");
+const activeView = ref<"pos"|"items"|"inventory-import"|"purchasing"|"receipts"|"stores"|"customers"|"employees"|"reports"|"integrations"|"backoffice-ai"|"shifts"|"backups"|"settings"|"forecasts"|"print-downloads"|"back-office"|"superadmin"|"subscription">("pos");
+let viewBeforeSaasPlans: typeof activeView.value = "pos";
+const saasPlans = ref<SaasPlan[]>([]);
+const saasPlanSelection = ref("starter");
+const saasBillingLoading = ref(false);
+const saasBillingError = ref("");
+const subscriptionRequired = computed(() =>
+  Boolean(authUser.value?.organization && authUser.value.subscription?.access_allowed !== true)
+);
 const workspaceAccess = ref({ posAccess: false, backOfficeAccess: false });
 const apiFeatures = ref<string[]>([]);
 
 function hasApiFeature(feature: string) {
   return apiFeatures.value.includes(feature);
+}
+
+function hasSaasEntitlement(entitlement: string) {
+  const user = authUser.value;
+  return !user?.organization || user.subscription?.entitlements?.[entitlement] === true;
 }
 
 function isPosWorkspaceView(view: typeof activeView.value) {
@@ -289,6 +298,17 @@ function applyWorkspaceAccess(access: { posAccess: boolean; backOfficeAccess: bo
   }
 }
 
+function scrollActiveViewToTop() {
+  void nextTick(() => {
+    const scrollableView = document.querySelector<HTMLElement>(
+      ".pos-content .management-panel, .pos-content .catalog-panel, .pos-content .back-office-page"
+    );
+    if (scrollableView) scrollableView.scrollTop = 0;
+  });
+}
+
+watch(activeView, scrollActiveViewToTop);
+
 function selectView(view: typeof activeView.value) {
   if (authUser.value?.posMode && !isPosWorkspaceView(view)) return;
   if (!canOpenView(view, officeConnectionStatus.value)) return;
@@ -297,8 +317,11 @@ function selectView(view: typeof activeView.value) {
     showToast(`Tu perfil no tiene acceso al ${isPosWorkspaceView(view) ? "TPV" : "Back Office"}.`);
     return;
   }
+  const viewWasAlreadyActive = activeView.value === view;
   activeView.value = view;
+  if (viewWasAlreadyActive) scrollActiveViewToTop();
   sidebarOpen.value = false;
+  if (view === "superadmin") void loadSuperadminConsole();
   if (view === "print-downloads") void loadPrintClientReleases();
   if (view === "forecasts") void generateForecasts();
   if (view === "backoffice-ai") {
@@ -448,8 +471,21 @@ type CurrencyCode = "MXN" | "USD";
 type BackupSettings = { enabled:boolean; scheduled_time:string; retention_days:number; last_scheduled_date:string|null; updated_at:string; timezone:string };
 type BackupRun = { id:number; trigger_type:"scheduled"|"manual"; status:"running"|"completed"|"failed"; report_date:string; snapshot_count:number; deleted_count:number; started_at:string; completed_at:string|null; error:string|null };
 type StoreOption = {id:number;name:string;address:string};
-type SessionUser = {id:number;name:string;username:string;role:string;accessRoleId:string|null;storeId:number;stores:StoreOption[];posMode:boolean};
+type SaasPlan = {id:string;nombre:string;descripcion:string;precio:number|null;moneda:string;intervalo:string};
+type SaasSubscription = {status:string;plan:{id:string;name:string}|null;current_period_end:string|null;access_allowed:boolean;billing_portal_available:boolean;can_checkout:boolean;entitlements:Record<string,boolean>};
+type SessionUser = {
+  id:number;name:string;username:string;role:string;isSuperadmin?:boolean;accessRoleId:string|null;
+  storeId:number;stores:StoreOption[];posMode:boolean;
+  organization?:{id:number;name:string;role:"admin"|"member"}|null;
+  subscription?:SaasSubscription|null;
+};
 const authUser = ref<SessionUser|null>(null);
+const saasPlanViewHidden = computed(() =>
+  Boolean(authUser.value?.posMode && authUser.value.subscription?.access_allowed === true)
+);
+watch(saasPlanViewHidden, (hidden) => {
+  if (hidden && activeView.value === "subscription") activeView.value = "pos";
+});
 const globalLoading = ref(true);
 let globalLoadingTasks = 0;
 function beginGlobalLoading() {
@@ -469,24 +505,432 @@ const offlineStorageError = ref("");
 const offlineQueueOpen = ref(false);
 const productCatalogScope = ref("");
 const saleSubmitting = ref(false);
-const publicStores = ref<Array<{id:number;name:string}>>([]);
-const publicStoresLoading = ref(true);
-const publicStoresError = ref("");
 const serviceOnline = ref(false);
 const selectedStoreId = ref<number|null>(null);
+const isLoginView = ref(typeof window !== "undefined" && window.location.hash === "#landing-login");
 const modifierGroupsAvailableInCurrentStore = computed(() => activeModifierManagerGroups.value.filter((group) =>
   group.availableInAllStores === 1 || (selectedStoreId.value !== null && group.storeIds.includes(selectedStoreId.value))
 ));
 const currentYear = new Date().getFullYear();
+type LandingPrinter = {
+  name: string;
+  connections: string[];
+  format: "Mostrador" | "Portátil" | "Cocina";
+  featured?: boolean;
+  summary?: string;
+};
+const landingPrinterCatalog: LandingPrinter[] = [
+  { name: "Star mPOP", connections: ["Bluetooth"], format: "Mostrador", featured: true, summary: "Impresora y cajón de efectivo reunidos en un solo equipo." },
+  { name: "Star TSP143IIIU", connections: ["USB"], format: "Mostrador" },
+  { name: "Star TSP654IILAN", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Star SP742", connections: ["Ethernet"], format: "Cocina" },
+  { name: "Star mC-Print3", connections: ["USB", "Bluetooth", "Ethernet"], format: "Mostrador", featured: true, summary: "Ofrece tres opciones de conexión para adaptarse a diferentes instalaciones." },
+  { name: "Star TSP143IIILAN", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Star TSP654IIBl", connections: ["Bluetooth"], format: "Mostrador" },
+  { name: "Epson TM-m30II-SL", connections: ["USB", "Bluetooth", "Ethernet"], format: "Mostrador", featured: true, summary: "Impresora de mostrador con soporte de tableta integrado." },
+  { name: "Epson TM-T20II", connections: ["Ethernet"], format: "Mostrador", featured: true, summary: "Modelo de mostrador con conexión Ethernet." },
+  { name: "Epson TM-T88IV", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Epson TM-T88V", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Epson TM-T88VI-i", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Epson TM-m30", connections: ["USB", "Bluetooth", "Ethernet"], format: "Mostrador" },
+  { name: "Sam4s GIANT-100D", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Citizen CT-E651ET", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Citizen CT-E651BT", connections: ["Bluetooth"], format: "Mostrador" },
+  { name: "Seiko RP-F10 LAN", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "SPRT SP-POS890", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "GP-U80300I", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "GP-58130IIC", connections: ["Ethernet", "Bluetooth"], format: "Mostrador" },
+  { name: "GP-L80250II", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Xprinter XP-Q200", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Xprinter XP-Q800", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Posiflex Aura 6900", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Bematech LR2000", connections: ["Ethernet"], format: "Mostrador" },
+  { name: "Star SM-T300i", connections: ["Bluetooth"], format: "Portátil" },
+  { name: "Star SM-S210i", connections: ["Bluetooth"], format: "Portátil" },
+  { name: "Epson TM-P20", connections: ["Bluetooth"], format: "Portátil", featured: true, summary: "Formato portátil para emitir tickets sin depender de una caja fija." },
+  { name: "Seiko MP-B20", connections: ["Bluetooth"], format: "Portátil" },
+  { name: "Seiko MP-B30", connections: ["Bluetooth"], format: "Portátil", featured: true, summary: "Impresora móvil Bluetooth de 3 pulgadas." },
+  { name: "EastRoyce ER-58A", connections: ["Bluetooth"], format: "Portátil" },
+  { name: "EastRoyce ER-80WF", connections: ["Bluetooth"], format: "Portátil" }
+];
+const landingFeaturedPrinters = landingPrinterCatalog.filter((printer) => printer.featured);
 const loginForm = ref({ storeId: null as number|null, username: "", password: "" });
 const loginMode = ref<"account" | "cashier-pin">("account");
+const authPanel = ref<"login" | "recover" | "verify-email" | "register">("login");
+const recoveryStep = ref<"request" | "reset" | "done">("request");
+const recoveryForm = ref({ username: "", email: "", code: "", password: "" });
+const recoveryMessage = ref("");
+const recoveryError = ref("");
+const recoverySubmitting = ref(false);
+const registrationStep = ref<"details" | "verify">("details");
+const registrationForm = ref({
+  name: "", organizationName: "", username: "", email: "", password: "", confirmPassword: "", code: ""
+});
+const registrationMessage = ref("");
+const registrationError = ref("");
+const registrationSubmitting = ref(false);
+const emailVerificationStep = ref<"request" | "confirm" | "done">("request");
+const emailVerificationForm = ref({ username: "", email: "", code: "" });
+const emailVerificationMessage = ref("");
+const emailVerificationError = ref("");
+const emailVerificationSubmitting = ref(false);
+const loginNeedsStoreSelection = ref(false);
+const loginAvailableStores = ref<Array<{id:number;name:string}>>([]);
 const cashierPin = ref("");
-const pinCashiers = ref<Array<{id:number;name:string}>>([]);
-const selectedPinCashierId = ref<number|null>(null);
-const pinCashiersLoading = ref(false);
-let pinCashierLoadSequence = 0;
 const loginError = ref("");
+type LoginTerminalSession = {
+  id: string;
+  displayName: string;
+  storeName: string | null;
+  userName: string;
+  lastSeenAt: string | null;
+  expiresAt: string;
+};
+const terminalLimitSessions = ref<LoginTerminalSession[]>([]);
+const terminalRevocationToken = ref("");
+const terminalRevokingSessionId = ref("");
+const showTerminalSessionOptions = ref(false);
 const loginSubmitting = ref(false);
+let cashierPinLoginTimer: number | null = null;
+type SuperadminStatus = {
+  superadmin: string;
+  accounts: number;
+  subscriptions: number;
+  active_subscriptions: number;
+};
+type SuperadminAccount = {
+  id: number;
+  owner_user_id: number;
+  name: string;
+  status: string;
+  owner_name: string;
+  owner_username: string;
+  owner_active: number;
+  tenant_role: string | null;
+  store_count: number;
+  created_at: string;
+  updated_at: string;
+};
+type SuperadminSubscription = {
+  id: number;
+  account_id: number;
+  account_name: string;
+  owner_name: string;
+  plan_name: string;
+  plan_code: string;
+  status: string;
+  current_period_end: string|null;
+  cancel_at_period_end: boolean;
+};
+type SuperadminPlan = {
+  id: number;
+  code: string;
+  name: string;
+  description: string;
+  amount: number|null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+};
+type SuperadminUser = {
+  id: number;
+  name: string;
+  username: string;
+  role: string;
+  active: number;
+};
+const superadminStatus = ref<SuperadminStatus|null>(null);
+const superadminAccounts = ref<SuperadminAccount[]>([]);
+const superadminSubscriptions = ref<SuperadminSubscription[]>([]);
+const superadminPlans = ref<SuperadminPlan[]>([]);
+const superadminUsers = ref<SuperadminUser[]>([]);
+const superadminLoading = ref(false);
+const superadminError = ref("");
+const superadminTab = ref<"overview"|"accounts"|"plans"|"subscriptions">("overview");
+const superadminAccountForm = ref({ id: null as number|null, ownerUserId: null as number|null, name: "", status: "active" });
+const superadminPlanForm = ref({ code: "", name: "", description: "", amount: null as number|null, status: "active" });
+const superadminSubscriptionForm = ref({
+  id: null as number|null,
+  accountId: null as number|null,
+  planCode: "",
+  status: "active",
+  currentPeriodEnd: "",
+  cancelAtPeriodEnd: false
+});
+
+async function loadSuperadminConsole() {
+  if (!authUser.value?.isSuperadmin) return;
+  superadminLoading.value = true;
+  superadminError.value = "";
+  try {
+    const [statusResponse, accountsResponse, subscriptionsResponse, plansResponse, usersResponse] = await Promise.all([
+      fetch("/api/superadmin/status", { credentials: "include", cache: "no-store" }),
+      fetch("/api/superadmin/accounts", { credentials: "include", cache: "no-store" }),
+      fetch("/api/saas/admin/subscriptions", { credentials: "include", cache: "no-store" }),
+      fetch("/api/superadmin/plans", { credentials: "include", cache: "no-store" }),
+      fetch("/api/superadmin/users", { credentials: "include", cache: "no-store" })
+    ]);
+    const statusPayload = await statusResponse.json().catch(() => ({}));
+    const accountsPayload = await accountsResponse.json().catch(() => ({}));
+    const subscriptionsPayload = await subscriptionsResponse.json().catch(() => ({}));
+    const plansPayload = await plansResponse.json().catch(() => ({}));
+    const usersPayload = await usersResponse.json().catch(() => ({}));
+    if (!statusResponse.ok) throw new Error(statusPayload.error || "No se pudo consultar el estado global.");
+    if (!accountsResponse.ok) throw new Error(accountsPayload.error || "No se pudieron consultar las cuentas SaaS.");
+    if (!subscriptionsResponse.ok) throw new Error(subscriptionsPayload.error || "No se pudieron consultar las suscripciones.");
+    if (!plansResponse.ok) throw new Error(plansPayload.error || "No se pudieron consultar los planes.");
+    if (!usersResponse.ok) throw new Error(usersPayload.error || "No se pudieron consultar los usuarios.");
+    superadminStatus.value = statusPayload.data;
+    superadminAccounts.value = Array.isArray(accountsPayload.data) ? accountsPayload.data : [];
+    superadminSubscriptions.value = Array.isArray(subscriptionsPayload.data) ? subscriptionsPayload.data : [];
+    superadminPlans.value = Array.isArray(plansPayload.data) ? plansPayload.data : [];
+    superadminUsers.value = Array.isArray(usersPayload.data) ? usersPayload.data : [];
+  } catch (error) {
+    superadminError.value = error instanceof Error ? error.message : "No se pudo cargar la consola de superadministrador.";
+  } finally {
+    superadminLoading.value = false;
+  }
+}
+
+async function setSuperadminSubscriptionState(subscriptionId: number, state: "suspend"|"reactivate") {
+    superadminLoading.value = true;
+    superadminError.value = "";
+    try {
+      const response = await fetch(`/api/superadmin/subscriptions/${subscriptionId}/${state}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: state === "suspend" ? "Suspensión manual desde consola global" : "Reactivación manual desde consola global" })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo actualizar la suscripción.");
+      await loadSuperadminConsole();
+      showToast(state === "suspend" ? "Suscripción suspendida." : "Suscripción reactivada.");
+    } catch (error) {
+      superadminError.value = error instanceof Error ? error.message : "No se pudo actualizar la suscripción.";
+    } finally {
+      superadminLoading.value = false;
+    }
+  }
+
+function editSuperadminAccount(account: SuperadminAccount) {
+    superadminAccountForm.value = {
+      id: account.id,
+      ownerUserId: account.owner_user_id,
+      name: account.name,
+      status: account.status
+    };
+  }
+
+function resetSuperadminAccountForm() {
+    superadminAccountForm.value = { id: null, ownerUserId: null, name: "", status: "active" };
+  }
+
+async function saveSuperadminAccount() {
+    if (!superadminAccountForm.value.name.trim()) {
+      superadminError.value = "El nombre de la cuenta es obligatorio.";
+      return;
+    }
+    if (superadminAccountForm.value.id === null && superadminAccountForm.value.ownerUserId === null) {
+      superadminError.value = "Selecciona el usuario propietario.";
+      return;
+    }
+    superadminLoading.value = true;
+    superadminError.value = "";
+    try {
+      const id = superadminAccountForm.value.id;
+      const response = await fetch(id === null ? "/api/superadmin/accounts" : `/api/superadmin/accounts/${id}`, {
+        method: id === null ? "POST" : "PUT",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          owner_user_id: superadminAccountForm.value.ownerUserId,
+          name: superadminAccountForm.value.name,
+          status: superadminAccountForm.value.status
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo guardar la cuenta.");
+      resetSuperadminAccountForm();
+      await loadSuperadminConsole();
+      showToast(id === null ? "Cuenta SaaS creada." : "Cuenta SaaS actualizada.");
+    } catch (error) {
+      superadminError.value = error instanceof Error ? error.message : "No se pudo guardar la cuenta.";
+    } finally {
+      superadminLoading.value = false;
+    }
+  }
+
+async function deleteSuperadminAccount(accountId: number) {
+    superadminLoading.value = true;
+    superadminError.value = "";
+    try {
+      const response = await fetch(`/api/superadmin/accounts/${accountId}`, {
+        method: "DELETE",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Eliminacion logica desde la consola SaaS" })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo suspender la cuenta.");
+      await loadSuperadminConsole();
+      showToast("Cuenta SaaS suspendida.");
+    } catch (error) {
+      superadminError.value = error instanceof Error ? error.message : "No se pudo suspender la cuenta.";
+    } finally {
+      superadminLoading.value = false;
+    }
+  }
+
+function editSuperadminPlan(plan: SuperadminPlan) {
+    superadminPlanForm.value = {
+      code: plan.code,
+      name: plan.name,
+      description: plan.description,
+      amount: plan.amount,
+      status: plan.status
+    };
+  }
+
+function resetSuperadminPlanForm() {
+    superadminPlanForm.value = { code: "", name: "", description: "", amount: null, status: "active" };
+  }
+
+async function saveSuperadminPlan() {
+    if (!superadminPlanForm.value.name.trim()) {
+      superadminError.value = "El nombre del plan es obligatorio.";
+      return;
+    }
+    if (!superadminPlanForm.value.code.trim()) {
+      superadminError.value = "El codigo del plan es obligatorio.";
+      return;
+    }
+    const existing = superadminPlans.value.some((plan) => plan.code === superadminPlanForm.value.code);
+    superadminLoading.value = true;
+    superadminError.value = "";
+    try {
+      const response = await fetch(existing ? `/api/superadmin/plans/${encodeURIComponent(superadminPlanForm.value.code)}` : "/api/superadmin/plans", {
+        method: existing ? "PUT" : "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: superadminPlanForm.value.code,
+          name: superadminPlanForm.value.name,
+          description: superadminPlanForm.value.description,
+          amount: superadminPlanForm.value.amount,
+          status: superadminPlanForm.value.status
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo guardar el plan.");
+      resetSuperadminPlanForm();
+      await loadSuperadminConsole();
+      showToast(existing ? "Plan actualizado." : "Plan creado.");
+    } catch (error) {
+      superadminError.value = error instanceof Error ? error.message : "No se pudo guardar el plan.";
+    } finally {
+      superadminLoading.value = false;
+    }
+  }
+
+async function deleteSuperadminPlan(planCode: string) {
+    superadminLoading.value = true;
+    superadminError.value = "";
+    try {
+      const response = await fetch(`/api/superadmin/plans/${encodeURIComponent(planCode)}`, {
+        method: "DELETE",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Archivado desde la consola SaaS" })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo archivar el plan.");
+      await loadSuperadminConsole();
+      showToast("Plan archivado.");
+    } catch (error) {
+      superadminError.value = error instanceof Error ? error.message : "No se pudo archivar el plan.";
+    } finally {
+      superadminLoading.value = false;
+    }
+  }
+
+function editSuperadminSubscription(subscription: SuperadminSubscription) {
+    superadminSubscriptionForm.value = {
+      id: subscription.id,
+      accountId: subscription.account_id,
+      planCode: subscription.plan_code,
+      status: subscription.status,
+      currentPeriodEnd: subscription.current_period_end ? String(subscription.current_period_end).slice(0, 16) : "",
+      cancelAtPeriodEnd: subscription.cancel_at_period_end
+    };
+  }
+
+function resetSuperadminSubscriptionForm() {
+    superadminSubscriptionForm.value = {
+      id: null,
+      accountId: null,
+      planCode: "",
+      status: "active",
+      currentPeriodEnd: "",
+      cancelAtPeriodEnd: false
+    };
+  }
+
+async function saveSuperadminSubscription() {
+    if (superadminSubscriptionForm.value.accountId === null || !superadminSubscriptionForm.value.planCode) {
+      superadminError.value = "Selecciona una cuenta y un plan.";
+      return;
+    }
+    superadminLoading.value = true;
+    superadminError.value = "";
+    try {
+      const id = superadminSubscriptionForm.value.id;
+      const response = await fetch(id === null ? "/api/saas/admin/subscriptions" : `/api/saas/admin/subscriptions/${id}`, {
+        method: id === null ? "POST" : "PUT",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          account_id: superadminSubscriptionForm.value.accountId,
+          plan_id: superadminSubscriptionForm.value.planCode,
+          status: superadminSubscriptionForm.value.status,
+          current_period_end: superadminSubscriptionForm.value.currentPeriodEnd
+            ? new Date(superadminSubscriptionForm.value.currentPeriodEnd).toISOString()
+            : null,
+          cancel_at_period_end: superadminSubscriptionForm.value.cancelAtPeriodEnd
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo guardar la suscripción.");
+      resetSuperadminSubscriptionForm();
+      await loadSuperadminConsole();
+      showToast(id === null ? "Suscripción creada." : "Suscripción actualizada.");
+    } catch (error) {
+      superadminError.value = error instanceof Error ? error.message : "No se pudo guardar la suscripción.";
+    } finally {
+      superadminLoading.value = false;
+    }
+  }
+
+async function deleteSuperadminSubscription(subscriptionId: number) {
+    superadminLoading.value = true;
+    superadminError.value = "";
+    try {
+      const response = await fetch(`/api/saas/admin/subscriptions/${subscriptionId}`, {
+        method: "DELETE",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Cancelacion logica desde la consola SaaS" })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo cancelar la suscripción.");
+      await loadSuperadminConsole();
+      showToast("Suscripción cancelada.");
+    } catch (error) {
+      superadminError.value = error instanceof Error ? error.message : "No se pudo cancelar la suscripción.";
+    } finally {
+      superadminLoading.value = false;
+    }
+}
 const stores = ref<StoreOption[]>([]);
 const selectedForecastStoreIds = ref<number[]>([]);
 const forecastData = ref<ForecastResponse|null>(null);
@@ -504,7 +948,7 @@ const inventoryRiskAlertTotal = ref(0);
 const inventoryRiskAlertSignature = ref("");
 let dismissedInventoryRiskSignature = "";
 type Employee = {
-  id:number;name:string;username:string;role:"admin"|"manager"|"cashier";active:number;created_at?:string;
+  id:number;name:string;username:string;email:string;emailVerifiedAt?:string|null;role:"admin"|"manager"|"cashier";isSuperadmin?:boolean;active:number;created_at?:string;
   storeIds:number[];accessRoleId:string|null;accessRoleName:string|null;loginPinConfigured?:number;
 };
 type OpenTicketSummary = {id:string;name:string;orderType:string;updatedAt:string;lineCount:number};
@@ -626,7 +1070,8 @@ const selectedArchivableCategories = computed(() => archivableCategories.value.f
 ));
 const employeeFormOpen = ref(false);
 const employeeForm = ref({
-  id: null as number | null, name: "", username: "", role: "cashier" as Employee["role"],
+  id: null as number | null, name: "", username: "", email: "", initialEmail: "", emailVerifiedAt: null as string|null,
+  role: "cashier" as Employee["role"],
   accessRoleId: null as string | null, password: "", pin: "", loginPin: "", clearLoginPin: false,
   loginPinConfigured: false, active: true, storeIds: [] as number[]
 });
@@ -989,11 +1434,7 @@ function localDateInputValue(date = new Date()) {
 const reportDate = ref(localDateInputValue());
 const reportStoreId = ref("SUC001");
 const availableCategories = computed(() => categories.value.filter((category) => category !== "All"));
-const activeStore = computed(() =>
-  stores.value.find((store) => store.id === selectedStoreId.value) ||
-  publicStores.value.find((store) => store.id === selectedStoreId.value) ||
-  null
-);
+const activeStore = computed(() => stores.value.find((store) => store.id === selectedStoreId.value) || null);
 const currentOfflineScope = computed(() =>
   authUser.value && selectedStoreId.value !== null
     ? offlineSalesScope(authUser.value.id, selectedStoreId.value)
@@ -1170,7 +1611,7 @@ function commitCartLine(
   const signature = modifiers.map((modifier) => modifier.optionId).sort((a,b) => a-b).join(",");
   const line = cart.value.find((item) =>
     item.product.id === product.id &&
-    item.variant?.id === (variant?.id || null) &&
+    (item.variant?.id ?? null) === (variant?.id ?? null) &&
     item.modifiers.map((modifier) => modifier.optionId).sort((a,b) => a-b).join(",") === signature &&
     (item.unitPriceOverride ?? null) === unitPriceOverride
   );
@@ -2510,6 +2951,7 @@ function openCheckout() {
   checkoutCurrency.value = systemCurrency.value;
   cashReceived.value = null;
   splitPayments.value = [];
+  splitPaymentOptionsOpen.value = false;
   checkoutOpen.value = true;
   void loadCheckoutCurrencyQuote();
 }
@@ -2584,6 +3026,83 @@ function showToast(message: string) {
   toast.value = message;
   if (toastTimer.value) window.clearTimeout(toastTimer.value);
   toastTimer.value = window.setTimeout(() => { toast.value = ""; }, 2200);
+}
+
+function showSaasFeatureNotice(message?: string) {
+  saasFeatureNoticeMessage.value = message || "La función solicitada no está incluida en el plan de esta organización.";
+  saasFeatureNoticeOpen.value = true;
+  if (saasFeatureNoticeTimer !== null) window.clearTimeout(saasFeatureNoticeTimer);
+  saasFeatureNoticeTimer = window.setTimeout(() => {
+    saasFeatureNoticeOpen.value = false;
+    saasFeatureNoticeTimer = null;
+  }, 7000);
+}
+
+function dismissSaasFeatureNotice() {
+  saasFeatureNoticeOpen.value = false;
+  if (saasFeatureNoticeTimer !== null) window.clearTimeout(saasFeatureNoticeTimer);
+  saasFeatureNoticeTimer = null;
+}
+
+function installSaasFeatureNoticeInterceptor() {
+  if (originalWindowFetch !== null) return;
+  originalWindowFetch = window.fetch;
+  const nativeFetch = originalWindowFetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await nativeFetch(input, init);
+    if (response.status !== 403 || !response.headers.get("content-type")?.includes("application/json")) return response;
+    try {
+      const payload: unknown = await response.clone().json();
+      if (
+        isObjectRecord(payload) &&
+        payload.code === "SAAS_FEATURE_NOT_INCLUDED" &&
+        typeof payload.entitlement === "string" &&
+        saasFeatureNoticeAppliesToView(payload.entitlement, activeView.value)
+      ) {
+        showSaasFeatureNotice(typeof payload.error === "string" ? payload.error : undefined);
+      }
+    } catch {
+      return response;
+    }
+    return response;
+  };
+}
+
+function openSaasPlans() {
+  if (saasPlanViewHidden.value) {
+    activeView.value = "pos";
+    dismissSaasFeatureNotice();
+    return;
+  }
+  viewBeforeSaasPlans = activeView.value;
+  dismissSaasFeatureNotice();
+  activeView.value = "subscription";
+  sidebarOpen.value = false;
+  void loadSaasPlans();
+}
+
+function closeSaasPlans() {
+  activeView.value = viewBeforeSaasPlans === "subscription" ? "pos" : viewBeforeSaasPlans;
+}
+
+async function openSaasBillingPortal() {
+  if (!authUser.value?.organization || authUser.value.organization.role !== "admin" || saasBillingLoading.value) return;
+  saasBillingLoading.value = true;
+  saasBillingError.value = "";
+  try {
+    const response = await fetch("/api/saas/subscription/portal", {
+      method: "POST",
+      credentials: "include"
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo abrir la gestión de suscripción.");
+    if (typeof payload.data?.portal_url !== "string") throw new Error("Stripe no devolvió un enlace de facturación válido.");
+    window.location.assign(payload.data.portal_url);
+  } catch (error) {
+    saasBillingError.value = error instanceof Error ? error.message : "No se pudo abrir la gestión de suscripción.";
+  } finally {
+    saasBillingLoading.value = false;
+  }
 }
 
 function roundedSaleAmount(amount: number) {
@@ -3053,12 +3572,18 @@ function addSplitPayment(method: PaymentMethodCode = "Cash") {
   }
   const allocated = splitPaymentSum.value;
   const remaining = Math.max(0, total.value - allocated);
+  splitPaymentOptionsOpen.value = true;
   splitPayments.value.push({
     method,
     currency: systemCurrency.value,
     amount: remaining,
     cashReceived: method === "Cash" ? remaining : null
   });
+}
+
+function removeSplitPayment(index: number) {
+  splitPayments.value.splice(index, 1);
+  if (splitPayments.value.length === 0) splitPaymentOptionsOpen.value = false;
 }
 
 const splitPaymentSum = computed(() =>
@@ -3110,30 +3635,60 @@ function selectDiscountRule(id: number | null) {
   manualDiscountValue.value = null;
 }
 
-async function login() {
+async function completeLogin(data: SessionUser) {
+  clearLoyaltyHistory();
+  authUser.value = data;
+  selectedStoreId.value = data.storeId;
+  if (data.posMode === true) activeView.value = "pos";
+  sidebarOpen.value = false;
+  productionQuery.value.storeId = data.storeId;
+  productionQuery.value.page = 1;
+  stores.value = data.stores;
+  selectedOfficeStoreIds.value = [officeStoreCode(data.storeId)];
+  loadOfficeLibrary(data.id);
+  loginForm.value.password = "";
+  cashierPin.value = "";
+  reportStoreId.value = officeStoreCode(data.storeId);
+  await loadData();
+  if (data.isSuperadmin === true) {
+    activeView.value = "superadmin";
+    await loadSuperadminConsole();
+  }
+  showToast(`¡Bienvenido(a), ${data.name}!`);
+}
+
+async function login(autoPin = false) {
   if (loginSubmitting.value) return;
+  if (cashierPinLoginTimer !== null) window.clearTimeout(cashierPinLoginTimer);
+  cashierPinLoginTimer = null;
   loginError.value = "";
-  if (!loginForm.value.storeId) {
-    loginError.value = "Selecciona la sucursal para continuar.";
+  terminalLimitSessions.value = [];
+  terminalRevocationToken.value = "";
+  showTerminalSessionOptions.value = false;
+  if (loginNeedsStoreSelection.value && !loginForm.value.storeId) {
+    loginError.value = "Selecciona una de tus sucursales para continuar.";
     return;
   }
   if (loginMode.value === "cashier-pin" &&
-    (!selectedPinCashierId.value || !/^\d{4,6}$/.test(cashierPin.value))) {
-    loginError.value = "Selecciona tu usuario e ingresa un PIN de 4 a 6 dígitos.";
+    (!loginForm.value.username.trim() || !/^\d{4,6}$/.test(cashierPin.value))) {
+    loginError.value = "Ingresa tu nombre de usuario y un PIN de 4 a 6 dígitos.";
     return;
   }
   loginSubmitting.value = true;
+  const submittedPin = loginMode.value === "cashier-pin" ? cashierPin.value : "";
   try {
     const endpoint = loginMode.value === "cashier-pin" ? "/api/auth/pin-login" : "/api/auth/login";
     const body = loginMode.value === "cashier-pin"
       ? {
-        storeId: loginForm.value.storeId,
-        cashierId: selectedPinCashierId.value,
+        username: loginForm.value.username,
         pin: cashierPin.value,
+        ...(loginNeedsStoreSelection.value ? { storeId: loginForm.value.storeId } : {}),
         deviceName: `POS · ${navigator.platform || "Navegador"}`
       }
       : {
-        ...loginForm.value,
+        username: loginForm.value.username,
+        password: loginForm.value.password,
+        ...(loginNeedsStoreSelection.value ? { storeId: loginForm.value.storeId } : {}),
         deviceName: `Web · ${navigator.platform || "Navegador"}`
       };
     const response = await fetch(endpoint, {
@@ -3144,42 +3699,358 @@ async function login() {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      loginError.value = data.error || "No se pudo iniciar sesión.";
-      if (loginMode.value === "cashier-pin") cashierPin.value = "";
+      if (data.code === "SAAS_LIMIT_REACHED" &&
+        typeof data.terminalRevocationToken === "string" &&
+        Array.isArray(data.activeTerminals) &&
+        data.activeTerminals.every((session: unknown) =>
+          isObjectRecord(session) &&
+          typeof session.id === "string" &&
+          typeof session.displayName === "string" &&
+          (session.storeName === null || typeof session.storeName === "string") &&
+          typeof session.userName === "string" &&
+          (session.lastSeenAt === null || typeof session.lastSeenAt === "string") &&
+          typeof session.expiresAt === "string"
+        )) {
+        terminalRevocationToken.value = data.terminalRevocationToken;
+        terminalLimitSessions.value = data.activeTerminals as LoginTerminalSession[];
+      }
+      if (!autoPin || cashierPin.value === submittedPin || response.status !== 401) {
+        loginError.value = data.error || "No se pudo iniciar sesión.";
+      }
       return;
     }
-    clearLoyaltyHistory();
-    authUser.value = data as SessionUser;
-    selectedStoreId.value = data.storeId;
-    if (data.posMode === true) activeView.value = "pos";
-    sidebarOpen.value = false;
-    productionQuery.value.storeId = data.storeId;
-    productionQuery.value.page = 1;
-    stores.value = data.stores;
-    selectedOfficeStoreIds.value = [officeStoreCode(data.storeId)];
-    loadOfficeLibrary(data.id);
-    loginForm.value.password = "";
-    cashierPin.value = "";
-    reportStoreId.value = officeStoreCode(data.storeId);
-    await loadData();
-    showToast(`¡Bienvenido(a), ${data.name}!`);
+    if (data.requiresStoreSelection === true && Array.isArray(data.stores)) {
+      loginAvailableStores.value = data.stores.filter((store): store is {id:number;name:string} =>
+        Number.isSafeInteger(store?.id) && typeof store?.name === "string"
+      );
+      if (loginAvailableStores.value.length === 0) {
+        loginError.value = "No tienes sucursales activas asignadas.";
+        return;
+      }
+      loginNeedsStoreSelection.value = true;
+      loginForm.value.storeId = null;
+      return;
+    }
+    loginNeedsStoreSelection.value = false;
+    loginAvailableStores.value = [];
+    await completeLogin(data as SessionUser);
   } catch {
     loginError.value = "No se pudo conectar con el POS. Comprueba tu conexión e inténtalo de nuevo.";
   } finally {
     loginSubmitting.value = false;
+    if (autoPin && cashierPin.value !== submittedPin) scheduleCashierPinLogin();
   }
 }
 
+async function revokeTerminalAtLogin(sessionId: string) {
+  if (!sessionId || !terminalRevocationToken.value || terminalRevokingSessionId.value) return;
+  terminalRevokingSessionId.value = sessionId;
+  loginError.value = "";
+  try {
+    const response = await fetch(`/api/auth/terminal-sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      headers: { "X-Terminal-Revocation-Token": terminalRevocationToken.value },
+      credentials: "include"
+    });
+    const payload: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(isObjectRecord(payload) && typeof payload.error === "string"
+        ? payload.error
+        : "No se pudo cerrar esa sesión.");
+    }
+    terminalLimitSessions.value = [];
+    terminalRevocationToken.value = "";
+    showTerminalSessionOptions.value = false;
+    await login();
+  } catch (error) {
+    loginError.value = error instanceof Error ? error.message : "No se pudo cerrar esa sesión.";
+    terminalLimitSessions.value = [];
+    terminalRevocationToken.value = "";
+    showTerminalSessionOptions.value = false;
+  } finally {
+    terminalRevokingSessionId.value = "";
+  }
+}
+
+function scheduleCashierPinLogin() {
+  if (cashierPinLoginTimer !== null) window.clearTimeout(cashierPinLoginTimer);
+  cashierPinLoginTimer = null;
+  if (
+    authUser.value ||
+    loginMode.value !== "cashier-pin" ||
+    loginNeedsStoreSelection.value ||
+    !loginForm.value.username.trim() ||
+    !/^\d{4,6}$/.test(cashierPin.value)
+  ) return;
+  cashierPinLoginTimer = window.setTimeout(() => {
+    cashierPinLoginTimer = null;
+    void login(true);
+  }, 450);
+}
+
 function setLoginMode(mode: "account" | "cashier-pin") {
+  if (cashierPinLoginTimer !== null) window.clearTimeout(cashierPinLoginTimer);
+  cashierPinLoginTimer = null;
   loginMode.value = mode;
   loginError.value = "";
   cashierPin.value = "";
-  if (mode === "cashier-pin") {
-    void loadPublicCashiers();
-  } else {
-    pinCashierLoadSequence += 1;
-    pinCashiers.value = [];
-    selectedPinCashierId.value = null;
+  loginNeedsStoreSelection.value = false;
+  loginAvailableStores.value = [];
+  loginForm.value.storeId = null;
+}
+
+function backToAccountCredentials() {
+  if (cashierPinLoginTimer !== null) window.clearTimeout(cashierPinLoginTimer);
+  cashierPinLoginTimer = null;
+  loginNeedsStoreSelection.value = false;
+  loginAvailableStores.value = [];
+  loginForm.value.storeId = null;
+  cashierPin.value = "";
+  loginError.value = "";
+}
+
+function openPasswordRecovery() {
+  recoveryForm.value = { username: loginForm.value.username, email: "", code: "", password: "" };
+  recoveryStep.value = "request";
+  recoveryMessage.value = "";
+  recoveryError.value = "";
+  authPanel.value = "recover";
+}
+
+function closePasswordRecovery() {
+  authPanel.value = "login";
+  recoveryStep.value = "request";
+  recoveryMessage.value = "";
+  recoveryError.value = "";
+  recoveryForm.value = { username: loginForm.value.username, email: "", code: "", password: "" };
+}
+
+function openRegistration() {
+  registrationStep.value = "details";
+  registrationMessage.value = "";
+  registrationError.value = "";
+  authPanel.value = "register";
+}
+
+function openEmailVerification() {
+  emailVerificationStep.value = "request";
+  emailVerificationForm.value = { username: loginForm.value.username, email: "", code: "" };
+  emailVerificationMessage.value = "";
+  emailVerificationError.value = "";
+  authPanel.value = "verify-email";
+}
+
+function returnToLogin() {
+  authPanel.value = "login";
+}
+
+async function submitRegistration() {
+  if (registrationSubmitting.value) return;
+  registrationError.value = "";
+  registrationMessage.value = "";
+  if (registrationForm.value.password !== registrationForm.value.confirmPassword) {
+    registrationError.value = "Las contraseñas no coinciden.";
+    return;
+  }
+  registrationSubmitting.value = true;
+  try {
+    const response = await fetch("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: registrationForm.value.name,
+        organizationName: registrationForm.value.organizationName,
+        username: registrationForm.value.username,
+        email: registrationForm.value.email,
+        password: registrationForm.value.password
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      registrationError.value = data.error || "No se pudo iniciar el registro.";
+      return;
+    }
+    registrationStep.value = "verify";
+    registrationMessage.value = data.message || "Si los datos permiten continuar, enviaremos un código al correo indicado.";
+  } catch {
+    registrationError.value = "No se pudo conectar con el POS. Inténtalo de nuevo.";
+  } finally {
+    registrationSubmitting.value = false;
+  }
+}
+
+async function resendRegistrationCode() {
+  if (registrationSubmitting.value) return;
+  registrationError.value = "";
+  registrationMessage.value = "";
+  registrationSubmitting.value = true;
+  try {
+    const response = await fetch("/api/auth/register/resend", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: registrationForm.value.username,
+        email: registrationForm.value.email
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      registrationError.value = data.error || "No se pudo reenviar el código.";
+      return;
+    }
+    registrationMessage.value = data.message || "Si el registro pendiente coincide, enviaremos un nuevo código.";
+  } catch {
+    registrationError.value = "No se pudo conectar con el POS. Inténtalo de nuevo.";
+  } finally {
+    registrationSubmitting.value = false;
+  }
+}
+
+async function verifyRegistration() {
+  if (registrationSubmitting.value) return;
+  registrationError.value = "";
+  registrationMessage.value = "";
+  registrationSubmitting.value = true;
+  try {
+    const response = await fetch("/api/auth/register/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({
+        username: registrationForm.value.username,
+        email: registrationForm.value.email,
+        code: registrationForm.value.code
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      registrationError.value = data.error || "No se pudo verificar el código.";
+      return;
+    }
+    authPanel.value = "login";
+    await completeLogin(data as SessionUser);
+    registrationForm.value.password = "";
+    registrationForm.value.confirmPassword = "";
+    registrationForm.value.code = "";
+  } catch {
+    registrationError.value = "No se pudo completar el registro. Inténtalo de nuevo.";
+  } finally {
+    registrationSubmitting.value = false;
+  }
+}
+
+async function requestEmailVerification() {
+  if (emailVerificationSubmitting.value) return;
+  emailVerificationError.value = "";
+  emailVerificationMessage.value = "";
+  emailVerificationSubmitting.value = true;
+  try {
+    const response = await fetch("/api/auth/email-verification/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: emailVerificationForm.value.username,
+        email: emailVerificationForm.value.email
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      emailVerificationError.value = data.error || "No se pudo solicitar la verificación.";
+      return;
+    }
+    emailVerificationStep.value = "confirm";
+    emailVerificationMessage.value = data.message || "Si la cuenta necesita verificar ese correo, enviaremos un código.";
+  } catch {
+    emailVerificationError.value = "No se pudo conectar con el POS. Inténtalo de nuevo.";
+  } finally {
+    emailVerificationSubmitting.value = false;
+  }
+}
+
+async function confirmEmailVerification() {
+  if (emailVerificationSubmitting.value) return;
+  emailVerificationError.value = "";
+  emailVerificationMessage.value = "";
+  emailVerificationSubmitting.value = true;
+  try {
+    const response = await fetch("/api/auth/email-verification/confirm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(emailVerificationForm.value)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      emailVerificationError.value = data.error || "No se pudo verificar el correo.";
+      return;
+    }
+    emailVerificationStep.value = "done";
+    emailVerificationMessage.value = data.message || "Correo verificado. Ya puedes iniciar sesión.";
+  } catch {
+    emailVerificationError.value = "No se pudo conectar con el POS. Inténtalo de nuevo.";
+  } finally {
+    emailVerificationSubmitting.value = false;
+  }
+}
+
+async function requestPasswordRecovery() {
+  if (recoverySubmitting.value) return;
+  recoveryError.value = "";
+  recoveryMessage.value = "";
+  recoverySubmitting.value = true;
+  try {
+    const response = await fetch("/api/auth/recovery/request", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: recoveryForm.value.username,
+        email: recoveryForm.value.email
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      recoveryError.value = data.error || "No se pudo procesar la solicitud.";
+      return;
+    }
+    recoveryStep.value = "reset";
+    recoveryMessage.value = data.message || "Si los datos coinciden con una cuenta activa, recibirás un código en el correo registrado.";
+  } catch {
+    recoveryError.value = "No se pudo conectar con el POS. Inténtalo de nuevo.";
+  } finally {
+    recoverySubmitting.value = false;
+  }
+}
+
+async function resetPasswordWithRecoveryCode() {
+  if (recoverySubmitting.value) return;
+  recoveryError.value = "";
+  recoveryMessage.value = "";
+  recoverySubmitting.value = true;
+  try {
+    const response = await fetch("/api/auth/recovery/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: recoveryForm.value.username,
+        email: recoveryForm.value.email,
+        code: recoveryForm.value.code,
+        password: recoveryForm.value.password
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      recoveryError.value = data.error || "No se pudo cambiar la contraseña.";
+      return;
+    }
+    recoveryStep.value = "done";
+    recoveryMessage.value = data.message || "La contraseña se cambió correctamente. Inicia sesión con tu nueva contraseña.";
+    loginForm.value.username = recoveryForm.value.username;
+    loginForm.value.password = "";
+    recoveryForm.value.code = "";
+    recoveryForm.value.password = "";
+  } catch {
+    recoveryError.value = "No se pudo conectar con el POS. Inténtalo de nuevo.";
+  } finally {
+    recoverySubmitting.value = false;
   }
 }
 
@@ -3187,51 +4058,34 @@ function addCashierPinDigit(digit: string) {
   if (!/^\d$/.test(digit) || cashierPin.value.length >= 6) return;
   cashierPin.value += digit;
   loginError.value = "";
+  scheduleCashierPinLogin();
+}
+
+function updateCashierPin(event: Event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const pin = input.value.replace(/\D/g, "").slice(0, 6);
+  input.value = pin;
+  cashierPin.value = pin;
+  loginError.value = "";
+  scheduleCashierPinLogin();
 }
 
 function removeCashierPinDigit() {
   cashierPin.value = cashierPin.value.slice(0, -1);
   loginError.value = "";
+  scheduleCashierPinLogin();
 }
 
 function clearCashierPin() {
   cashierPin.value = "";
   loginError.value = "";
-}
-
-async function loadPublicCashiers() {
-  const storeId = loginForm.value.storeId;
-  const requestId = ++pinCashierLoadSequence;
-  pinCashiers.value = [];
-  selectedPinCashierId.value = null;
-  if (!storeId) return;
-  pinCashiersLoading.value = true;
-  try {
-    const response = await fetch(`/api/public/cashiers?storeId=${encodeURIComponent(storeId)}`, { cache: "no-store" });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `No se pudieron cargar los cajeros (HTTP ${response.status}).`);
-    if (requestId !== pinCashierLoadSequence) return;
-    if (!Array.isArray(data)) throw new Error("La lista de cajeros recibida no es válida.");
-    pinCashiers.value = data.filter((cashier): cashier is {id:number;name:string} =>
-      Number.isSafeInteger(cashier?.id) && typeof cashier?.name === "string"
-    );
-    selectedPinCashierId.value = pinCashiers.value[0]?.id ?? null;
-    if (pinCashiers.value.length === 0) {
-      loginError.value = "No hay cajeros con PIN de acceso configurado en esta sucursal.";
-    }
-  } catch (error) {
-    if (requestId === pinCashierLoadSequence) {
-      loginError.value = error instanceof Error ? error.message : "No se pudieron cargar los cajeros.";
-    }
-  } finally {
-    if (requestId === pinCashierLoadSequence) pinCashiersLoading.value = false;
-  }
+  if (cashierPinLoginTimer !== null) window.clearTimeout(cashierPinLoginTimer);
+  cashierPinLoginTimer = null;
 }
 
 function loginStoreChanged() {
   loginError.value = "";
-  cashierPin.value = "";
-  if (loginMode.value === "cashier-pin") void loadPublicCashiers();
 }
 
 async function logout() {
@@ -3339,37 +4193,22 @@ async function logout() {
   loginForm.value.password = "";
   cart.value = [];
   currentShift.value = { shift: null, summary: null, movements: [] };
-  await loadPublicStores();
+  await loadPublicSystemStatus();
 }
 
-async function loadPublicStores() {
+async function loadPublicSystemStatus() {
   beginGlobalLoading();
-  publicStoresLoading.value = true;
-  publicStoresError.value = "";
   try {
-    const [healthResponse, storesResponse] = await Promise.all([
-      fetch("/api/health", { cache: "no-store" }),
-      fetch("/api/public/stores", { cache: "no-store" })
-    ]);
+    const healthResponse = await fetch("/api/health", { cache: "no-store" });
     if (!healthResponse.ok) throw new Error(`El servicio respondió HTTP ${healthResponse.status}.`);
     const healthPayload: unknown = await healthResponse.json().catch(() => null);
     apiFeatures.value = isObjectRecord(healthPayload) && Array.isArray(healthPayload.features)
       ? healthPayload.features.filter((feature): feature is string => typeof feature === "string")
       : [];
-    if (!storesResponse.ok) throw new Error(`No se pudieron cargar las sucursales (HTTP ${storesResponse.status}).`);
-    const loadedStores = await storesResponse.json() as Array<{id:number;name:string}>;
-    if (!Array.isArray(loadedStores) || loadedStores.length === 0) {
-      throw new Error("No hay sucursales activas disponibles para iniciar sesión.");
-    }
-    publicStores.value = loadedStores;
     serviceOnline.value = true;
-    loginForm.value.storeId = defaultLoginStoreId(loadedStores);
-    if (loginMode.value === "cashier-pin") void loadPublicCashiers();
-  } catch (error) {
-    publicStoresError.value = error instanceof Error ? error.message : "No se pudo conectar con el POS.";
+  } catch {
     serviceOnline.value = false;
   } finally {
-    publicStoresLoading.value = false;
     finishGlobalLoading();
   }
 }
@@ -4409,6 +5248,16 @@ async function saveCustomPaymentMethod(method: {
 }
 
 async function loadInventoryCount() {
+  if (!hasSaasEntitlement("inventory.basic")) {
+    inventoryCountState.value.current = null;
+    inventoryCountState.value.detail = null;
+    inventoryCountState.value.history = [];
+    inventoryCountState.value.loading = false;
+    inventoryCountState.value.detailLoading = false;
+    inventoryCountState.value.error = "";
+    inventoryCountState.value.detailError = "";
+    return;
+  }
   inventoryCountState.value.loading = true;
   inventoryCountState.value.error = "";
   try {
@@ -4778,6 +5627,73 @@ async function createTimeClockEntry(input: {
   }
 }
 
+async function loadSaasPlans() {
+  saasBillingLoading.value = true;
+  saasBillingError.value = "";
+  try {
+    const response = await fetch("/api/saas/plans", { credentials: "include", cache: "no-store" });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudieron cargar los planes.");
+    if (!Array.isArray(payload.data)) throw new Error("La lista de planes recibida no es válida.");
+    saasPlans.value = payload.data.filter((plan: unknown): plan is SaasPlan =>
+      isObjectRecord(plan) && typeof plan.id === "string" &&
+      typeof plan.nombre === "string" && typeof plan.descripcion === "string" &&
+      (typeof plan.precio === "number" || plan.precio === null) &&
+      typeof plan.moneda === "string" && typeof plan.intervalo === "string"
+    );
+    if (!saasPlans.value.some(plan => plan.id === saasPlanSelection.value)) {
+      saasPlanSelection.value = saasPlans.value[0]?.id || "";
+    }
+  } catch (error) {
+    saasBillingError.value = error instanceof Error ? error.message : "No se pudieron cargar los planes.";
+  } finally {
+    saasBillingLoading.value = false;
+  }
+}
+
+async function startSaasTrial() {
+  if (!authUser.value?.organization || authUser.value.organization.role !== "admin" || !saasPlanSelection.value) return;
+  saasBillingLoading.value = true;
+  saasBillingError.value = "";
+  try {
+    const response = await fetch("/api/saas/subscription/trial", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ plan_id: saasPlanSelection.value })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo iniciar la prueba.");
+    await loadData();
+  } catch (error) {
+    saasBillingError.value = error instanceof Error ? error.message : "No se pudo iniciar la prueba.";
+  } finally {
+    saasBillingLoading.value = false;
+  }
+}
+
+async function startSaasCheckout() {
+  if (!authUser.value?.organization || authUser.value.organization.role !== "admin" || !saasPlanSelection.value) return;
+  saasBillingLoading.value = true;
+  saasBillingError.value = "";
+  try {
+    const response = await fetch("/api/saas/subscription/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ plan_id: saasPlanSelection.value })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error?.message || payload.error || "No se pudo iniciar el pago.");
+    if (typeof payload.data?.checkout_url !== "string") throw new Error("Stripe no devolvió un enlace de pago válido.");
+    window.location.assign(payload.data.checkout_url);
+  } catch (error) {
+    saasBillingError.value = error instanceof Error ? error.message : "No se pudo iniciar el pago.";
+  } finally {
+    saasBillingLoading.value = false;
+  }
+}
+
 async function loadData() {
   beginGlobalLoading();
   const userAtRequestStart = authUser.value;
@@ -4859,11 +5775,59 @@ async function loadData() {
       resetOfficeLibraryMemory();
       return;
     }
-    const user = await meResponse.json() as SessionUser;
+    let user = await meResponse.json() as SessionUser;
+    if (authUser.value !== userAtRequestStart) return;
+    let checkoutReturnNotice = "";
+    const checkoutReturnUrl = new URL(window.location.href);
+    const checkoutSessionId = checkoutReturnUrl.searchParams.get("session_id");
+    if (checkoutReturnUrl.searchParams.get("subscription") === "success" && checkoutSessionId) {
+      try {
+        const confirmationResponse = await fetch("/api/saas/subscription/checkout/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ session_id: checkoutSessionId })
+        });
+        const confirmationPayload = await confirmationResponse.json().catch(() => ({}));
+        if (confirmationResponse.status === 202) {
+          checkoutReturnNotice = confirmationPayload.error?.message ||
+            "Stripe está confirmando el pago. Actualiza esta página en un momento.";
+        } else if (!confirmationResponse.ok) {
+          throw new Error(confirmationPayload.error?.message || "No se pudo confirmar la activación del plan.");
+        } else if (confirmationPayload.data?.access_allowed === true) {
+          const refreshedMeResponse = await fetch("/api/auth/me", { credentials: "include", cache: "no-store" });
+          if (!refreshedMeResponse.ok) throw new Error("El pago se confirmó, pero no se pudo actualizar la sesión.");
+          user = await refreshedMeResponse.json() as SessionUser;
+          checkoutReturnNotice = "Pago confirmado y plan activado.";
+          checkoutReturnUrl.searchParams.delete("subscription");
+          checkoutReturnUrl.searchParams.delete("session_id");
+          window.history.replaceState(
+            window.history.state,
+            "",
+            `${checkoutReturnUrl.pathname}${checkoutReturnUrl.search}${checkoutReturnUrl.hash}`
+          );
+        } else {
+          checkoutReturnNotice = "Stripe está confirmando la activación. Actualiza esta página en un momento.";
+        }
+      } catch (error) {
+        checkoutReturnNotice = error instanceof Error
+          ? error.message
+          : "No se pudo confirmar la activación del plan.";
+      }
+    }
     if (authUser.value !== userAtRequestStart) return;
     authUser.value = user;
+    if (user.isSuperadmin === true) activeView.value = "superadmin";
     selectedStoreId.value = user.storeId;
     stores.value = user.stores;
+    if (subscriptionRequired.value) {
+      activeView.value = "subscription";
+      await loadSaasPlans();
+      if (checkoutReturnNotice) saasBillingError.value = checkoutReturnNotice;
+      return;
+    }
+    if (checkoutReturnNotice) showToast(checkoutReturnNotice);
+    if (activeView.value === "subscription") activeView.value = user.isSuperadmin ? "superadmin" : "pos";
     workspaceAccess.value = { posAccess: false, backOfficeAccess: false };
     const actionPermissionsResponse = await fetch("/api/action-permissions/me", { credentials: "include" });
     if (!actionPermissionsResponse.ok) {
@@ -4953,7 +5917,7 @@ async function loadData() {
           : "No se pudo cargar el historial de inventario.";
         return null;
       }),
-      (hasApiFeature("inventory-adjustments")
+      (hasApiFeature("inventory-adjustments") && hasSaasEntitlement("inventory.advanced")
         ? fetch("/api/inventory/adjustments", { credentials: "include" })
         : Promise.resolve(null)).catch((error) => {
         inventoryAdjustments.value = [];
@@ -4969,7 +5933,9 @@ async function loadData() {
           : "No se pudieron cargar los descuentos.";
         return null;
       }),
-      fetch("/api/inventory/valuation", { credentials: "include" }).catch((error) => {
+      (hasSaasEntitlement("inventory.advanced")
+        ? fetch("/api/inventory/valuation", { credentials: "include" })
+        : Promise.resolve(null)).catch((error) => {
         inventoryValuation.value = [];
         inventoryValuationError.value = error instanceof Error
           ? error.message
@@ -4978,15 +5944,21 @@ async function loadData() {
       }),
       fetch("/api/pos-settings/order-types", { credentials: "include" }),
       fetch("/api/pos-settings/kitchen-printers", { credentials: "include" }),
-      fetch("/api/recipes", { credentials: "include" }),
-      fetch("/api/open-tickets", { credentials: "include" }).catch((error) => {
+      (hasSaasEntitlement("inventory.advanced")
+        ? fetch("/api/recipes", { credentials: "include" })
+        : Promise.resolve(null)),
+      (hasSaasEntitlement("pos.access")
+        ? fetch("/api/open-tickets", { credentials: "include" })
+        : Promise.resolve(null)).catch((error) => {
         openTickets.value = [];
         openTicketError.value = error instanceof Error
           ? error.message
           : "No se pudieron cargar los tickets abiertos.";
         return null;
       }),
-      fetch("/api/inventory/receipts", { credentials: "include" }).catch((error) => {
+      (hasSaasEntitlement("inventory.basic")
+        ? fetch("/api/inventory/receipts", { credentials: "include" })
+        : Promise.resolve(null)).catch((error) => {
         inventoryReceipts.value = [];
         inventoryReceiptsError.value = error instanceof Error
           ? error.message
@@ -5119,7 +6091,8 @@ async function loadData() {
     }
     if (kitchenPrintersResponse.ok) kitchenPrinters.value = await kitchenPrintersResponse.json();
     else kitchenPrintersError.value = `No se pudieron cargar las impresoras de cocina (HTTP ${kitchenPrintersResponse.status}).`;
-    if (recipesResponse.ok) recipes.value = await recipesResponse.json();
+    if (recipesResponse?.ok) recipes.value = await recipesResponse.json();
+    else if (!recipesResponse) recipes.value = [];
     await fetchProductionPage(productionQuery.value);
     if (openTicketsResponse?.ok) {
       openTickets.value = await openTicketsResponse.json();
@@ -5128,6 +6101,9 @@ async function loadData() {
       const errorPayload = await openTicketsResponse.json().catch(() => ({}));
       openTickets.value = [];
       openTicketError.value = errorPayload.error || `No se pudieron cargar los tickets (HTTP ${openTicketsResponse.status}).`;
+    } else {
+      openTickets.value = [];
+      openTicketError.value = "";
     }
     if (inventoryReceiptsResponse?.ok) {
       inventoryReceipts.value = await inventoryReceiptsResponse.json();
@@ -5136,6 +6112,9 @@ async function loadData() {
       const errorPayload = await inventoryReceiptsResponse.json().catch(() => ({}));
       inventoryReceipts.value = [];
       inventoryReceiptsError.value = errorPayload.error || `No se pudo cargar el historial de entradas (HTTP ${inventoryReceiptsResponse.status}).`;
+    } else {
+      inventoryReceipts.value = [];
+      inventoryReceiptsError.value = "";
     }
     if (inventoryValuationResponse?.ok) {
       const valuationData: unknown = await inventoryValuationResponse.json();
@@ -5152,6 +6131,9 @@ async function loadData() {
     } else if (inventoryValuationResponse) {
       inventoryValuation.value = [];
       inventoryValuationError.value = `No se pudo cargar la valoración de inventario (HTTP ${inventoryValuationResponse.status}).`;
+    } else {
+      inventoryValuation.value = [];
+      inventoryValuationError.value = "";
     }
     if (supplierResponse.ok) suppliers.value = await supplierResponse.json();
     if (purchaseOrderResponse.ok) purchaseOrders.value = await purchaseOrderResponse.json();
@@ -5183,6 +6165,9 @@ async function loadData() {
       inventoryAdjustmentsError.value = inventoryAdjustmentResponse.status === 404
         ? "El servidor publicado todavía no incluye la ruta de ajustes de stock."
         : `No se pudieron cargar los ajustes de stock (HTTP ${inventoryAdjustmentResponse.status}).`;
+    } else {
+      inventoryAdjustments.value = [];
+      inventoryAdjustmentsError.value = "";
     }
     if (modifierResponse.ok) modifierGroups.value = await modifierResponse.json();
     if (modifierManageResponse?.ok) {
@@ -5255,7 +6240,7 @@ async function loadData() {
 
 async function refreshWorkspaceAccess() {
   const userId = authUser.value?.id;
-  if (userId === undefined || refreshingWorkspaceAccess) return;
+  if (userId === undefined || subscriptionRequired.value || refreshingWorkspaceAccess) return;
   refreshingWorkspaceAccess = true;
   try {
     const response = await fetch("/api/action-permissions/me", { credentials: "include" });
@@ -5435,6 +6420,16 @@ function isProductionOrder(value: unknown): value is ProductionOrder {
 }
 
 async function fetchProductionPage(query: typeof productionQuery.value) {
+  if (!hasSaasEntitlement("inventory.advanced")) {
+    productionPageRequestId++;
+    productionOrders.value = [];
+    productionPagination.value = {
+      ...productionPagination.value,
+      loading: false,
+      error: "El plan actual no incluye inventario avanzado."
+    };
+    return;
+  }
   const requestId = ++productionPageRequestId;
   productionPagination.value.loading = true;
   productionPagination.value.error = "";
@@ -5653,14 +6648,7 @@ async function exportProductions() {
       throw new Error(payload.error || `No se pudo exportar el historial (HTTP ${response.status}).`);
     }
     const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "operaciones-inventario.csv";
-    document.body.append(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    downloadBlob(blob, "operaciones-inventario.csv");
   } catch (error) {
     productionPagination.value.error = error instanceof Error ? error.message : "No se pudo exportar el historial.";
   }
@@ -7149,6 +8137,24 @@ async function deleteItem(productId: number) {
   showToast("Se eliminó el artículo.");
 }
 
+async function clearDemoProducts() {
+  if (demoProductsActionLoading.value) return;
+  demoProductsActionLoading.value = true;
+  demoProductsActionError.value = "";
+  try {
+    const response = await fetch("/api/demo-products/clear", { method: "POST", credentials: "include" });
+    const data = await response.json().catch(() => ({})) as { archivedCount?: number; error?: string };
+    if (!response.ok) throw new Error(data.error || "No se pudieron retirar los productos de prueba.");
+    await loadData();
+    showToast(`Se retiraron ${data.archivedCount ?? 0} productos de prueba. Se conservó su historial.`);
+  } catch (error) {
+    demoProductsActionError.value = error instanceof Error ? error.message : "No se pudieron retirar los productos de prueba.";
+    showToast(demoProductsActionError.value);
+  } finally {
+    demoProductsActionLoading.value = false;
+  }
+}
+
 function openInventoryReceipt(productId = products.value[0]?.id || 0) {
   const product = products.value.find((entry) => entry.id === productId);
   inventoryReceiptForm.value = {
@@ -7648,6 +8654,9 @@ function editEmployee(employee?: Employee) {
       id: employee.id,
       name: employee.name,
       username: employee.username,
+      email: employee.email || "",
+      initialEmail: employee.email || "",
+      emailVerifiedAt: employee.emailVerifiedAt || null,
       role: employee.role,
       accessRoleId: employee.accessRoleId,
       password: "",
@@ -7662,6 +8671,9 @@ function editEmployee(employee?: Employee) {
       id: null,
       name: "",
       username: "",
+      email: "",
+      initialEmail: "",
+      emailVerifiedAt: null,
       role: "cashier",
       accessRoleId: null,
       password: "",
@@ -7709,11 +8721,12 @@ function toggleEmployeeStore(storeId:number) {
 
 async function saveEmployee() {
   const id = employeeForm.value.id;
+  const { name, username, email, role, accessRoleId, password, pin, loginPin, clearLoginPin, active, storeIds } = employeeForm.value;
   const response = await fetch(id ? `/api/users/${id}` : "/api/users", {
     method: id ? "PUT" : "POST",
     headers: { "Content-Type": "application/json" },
     credentials: "include",
-    body: JSON.stringify(employeeForm.value)
+    body: JSON.stringify({ name, username, email, role, accessRoleId, password, pin, loginPin, clearLoginPin, active, storeIds })
   });
   const data = await response.json();
   if (!response.ok) {
@@ -8549,14 +9562,7 @@ async function exportAiAnalysis(record: AiAnalysisExportRecord, format: AiAnalys
         `pos-ai-${sectionSlug}-${record.reportId}.${format}`;
     }
 
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = filename;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(blob, filename);
   } catch (error) {
     officeExportError.value = error instanceof Error ? error.message : "No se pudo exportar el reporte.";
   } finally {
@@ -8619,14 +9625,7 @@ async function exportData(format: "csv" | "json" = "csv") {
     const blob = await response.blob();
     const disposition = response.headers.get("Content-Disposition") || "";
     const match = disposition.match(/filename=\"([^\"]+)\"/);
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = match?.[1] || `pandemana-${activeView.value}.csv`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, match?.[1] || `pandemana-${activeView.value}.${format}`);
     showToast("Se descargó la exportación.");
   } catch (error) {
     showToast(error instanceof Error ? error.message : "No se pudo exportar.");
@@ -8694,15 +9693,8 @@ function handleInventoryImportMappingChange() {
 }
 
 function downloadInventoryImportTemplate() {
-  const blob = new Blob(["sku,producto,categoria,precio,existencias\r\n"], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = "plantilla-inventario.csv";
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
+  const blob = new Blob(["\uFEFFsku,producto,categoria,precio,existencias\r\n"], { type: "text/csv;charset=utf-8" });
+  downloadBlob(blob, "plantilla-inventario.csv");
 }
 
 function inventoryImportHeadersValue() {
@@ -8831,15 +9823,62 @@ function handleBrowserOffline() {
   networkOnline.value = false;
 }
 
+function handlePublicViewHashChange() {
+  const nextIsLoginView = window.location.hash === "#landing-login";
+  if (isLoginView.value === nextIsLoginView) return;
+  isLoginView.value = nextIsLoginView;
+  applySeoMetadata();
+  void nextTick(() => document.getElementById("top")?.scrollTo({ top: 0, behavior: "smooth" }));
+}
+
+function applySeoMetadata() {
+  if (typeof document === "undefined") return;
+
+  if (authUser.value) {
+    document.title = "dinamicStation | Área de trabajo";
+    setMetaTag("name", "robots", "noindex, nofollow");
+    return;
+  }
+
+  if (isLoginView.value) {
+    document.title = "Iniciar sesión | dinamicStation";
+    setMetaTag("name", "description", "Accede a tu cuenta de dinamicStation para gestionar ventas, inventario y sucursales.");
+  } else {
+    document.title = "dinamicStation | Sistema de punto de venta e inventario";
+    setMetaTag("name", "description", "dinamicStation es un punto de venta para administrar ventas, inventario, clientes, empleados y sucursales desde una sola plataforma.");
+  }
+  setMetaTag("name", "robots", "index, follow, max-image-preview:large");
+}
+
+function setMetaTag(attribute: "name" | "property", key: string, content: string) {
+  let element = document.head.querySelector<HTMLMetaElement>(`meta[${attribute}="${key}"]`);
+  if (!element) {
+    element = document.createElement("meta");
+    element.setAttribute(attribute, key);
+    document.head.appendChild(element);
+  }
+  element.setAttribute("content", content);
+}
+
 watch([authUser, selectedStoreId], () => {
+  applySeoMetadata();
   offlineSyncAuthRequired.value = false;
   void refreshOfflineSales();
 });
+watch(() => loginForm.value.username, () => {
+  if (loginMode.value === "cashier-pin") {
+    loginError.value = "";
+    scheduleCashierPinLogin();
+  }
+});
 
 onMounted(() => {
+  applySeoMetadata();
+  installSaasFeatureNoticeInterceptor();
+  window.addEventListener("hashchange", handlePublicViewHashChange);
   networkOnline.value = navigator.onLine;
   void loadData();
-  void loadPublicStores();
+  void loadPublicSystemStatus();
   void refreshOfflineSales();
   notificationPollTimer = window.setInterval(() => {
     if (authUser.value) {
@@ -8857,10 +9896,17 @@ onMounted(() => {
   window.addEventListener("android-pos-print-result", handleAndroidPrintResult);
 });
 onBeforeUnmount(() => {
+  if (cashierPinLoginTimer !== null) window.clearTimeout(cashierPinLoginTimer);
+  dismissSaasFeatureNotice();
+  if (originalWindowFetch !== null) {
+    window.fetch = originalWindowFetch;
+    originalWindowFetch = null;
+  }
   if (notificationPollTimer !== null) window.clearInterval(notificationPollTimer);
   if (offlineSyncPollTimer !== null) window.clearInterval(offlineSyncPollTimer);
   window.removeEventListener("online", handleBrowserOnline);
   window.removeEventListener("offline", handleBrowserOffline);
+  window.removeEventListener("hashchange", handlePublicViewHashChange);
   window.removeEventListener("focus", refreshWorkspaceAccess);
   window.removeEventListener("afterprint", clearPrintedReceipt);
   window.removeEventListener("afterprint", clearCashShiftPrintMode);
@@ -8870,21 +9916,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main v-if="!authUser" id="top" class="public-landing">
+  <main v-if="!authUser" id="top" class="public-landing" :class="{ 'public-login-page': isLoginView }">
     <header class="landing-nav">
-      <a class="landing-brand" href="#" aria-label="dinamicStation">
-        <span class="brand-symbol"><i></i><i></i><i></i><i></i></span>
+      <a class="landing-brand" :href="isLoginView ? '/' : '#top'" aria-label="dinamicStation">
+        <svg class="landing-brand-mark" viewBox="0 0 36 36" aria-hidden="true" focusable="false">
+          <rect x="5.5" y="5.5" width="25" height="25" rx="7"></rect>
+          <path d="M12 24v-5m6 5V12m6 12v-8"></path>
+        </svg>
         <span>dinamicStation <small>PUNTO DE VENTA Y GESTIÓN</small></span>
       </a>
-      <nav aria-label="Navegación de la página">
+      <nav v-if="!isLoginView" aria-label="Navegación de la página">
         <a href="#landing-features">Funciones</a>
+        <a href="#landing-hardware">Hardware</a>
         <a href="#landing-businesses">Negocios</a>
         <a href="#landing-faq">Preguntas</a>
         <a class="landing-nav-cta" href="#landing-login">Iniciar sesión</a>
       </nav>
+      <nav v-else aria-label="Navegación de inicio de sesión">
+        <a class="landing-nav-cta login-home-link" href="/">Volver al inicio</a>
+      </nav>
     </header>
 
-    <div class="landing-main">
+    <div v-if="!isLoginView" class="landing-main">
       <section class="landing-intro">
         <p class="landing-eyebrow"><span class="landing-status-dot" :class="{ offline: !serviceOnline }"></span>{{ serviceOnline ? 'PLATAFORMA EN LÍNEA' : 'SISTEMA DE PUNTO DE VENTA' }}</p>
         <h1>Tu negocio,<br><em>en cada detalle.</em></h1>
@@ -8907,71 +9960,244 @@ onBeforeUnmount(() => {
           <span class="landing-lock">✓</span>
           <span><b>Tu operación, con acceso controlado</b><small>Los permisos y las sucursales disponibles dependen de tu cuenta.</small></span>
         </div>
+        <div class="landing-hero-actions">
+          <a class="landing-hero-cta" href="#landing-login">Iniciar sesión <span aria-hidden="true">→</span></a>
+          <a class="landing-hero-secondary" href="#landing-features">Explorar funciones</a>
+        </div>
       </section>
 
+      <section class="landing-visual" aria-label="Vista ilustrativa de la plataforma">
+        <div class="landing-visual-glow"></div>
+        <div class="landing-visual-window">
+          <div class="landing-visual-topbar">
+            <span class="landing-visual-brand"><i></i><i></i><i></i><b>Resumen operativo</b></span>
+            <span class="landing-visual-period">VISTA GENERAL</span>
+          </div>
+          <div class="landing-visual-welcome">
+            <div><small>DINAMICSTATION</small><h2>Todo en orden.</h2><p>Una vista clara para tu operación diaria.</p></div>
+            <span class="landing-visual-mark" aria-hidden="true">✓</span>
+          </div>
+          <div class="landing-visual-metrics">
+            <article><span>Ventas</span><b><i></i> En un solo lugar</b></article>
+            <article><span>Inventario</span><b><i></i> Por sucursal</b></article>
+            <article><span>Equipo</span><b><i></i> Acceso organizado</b></article>
+          </div>
+          <div class="landing-visual-chart">
+            <div class="landing-chart-heading"><b>Actividad del negocio</b><span>POS · BACK OFFICE</span></div>
+            <div class="landing-chart-bars" aria-hidden="true">
+              <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+            </div>
+            <div class="landing-chart-axis"><span>VENTAS</span><span>INVENTARIO</span><span>REPORTES</span></div>
+          </div>
+        </div>
+        <div class="landing-floating-note"><span>✦</span><div><b>Tu negocio conectado</b><small>Operación, equipo e inventario</small></div></div>
+      </section>
+    </div>
+
+    <div v-else class="public-login-layout">
+      <section class="public-login-aside">
+        <p class="public-login-eyebrow"><span class="landing-status-dot" :class="{ offline: !serviceOnline }"></span> ACCESO SEGURO</p>
+        <h1>Tu equipo,<br><em>listo para operar.</em></h1>
+        <p>Entra a tu espacio de trabajo para continuar con las ventas y la gestión de tu negocio.</p>
+        <div class="public-login-benefits">
+          <span><i>✓</i> Acceso según tu perfil</span>
+          <span><i>✓</i> Sucursales autorizadas</span>
+          <span><i>✓</i> Punto de venta y gestión</span>
+        </div>
+      </section>
       <section id="landing-login" class="landing-login-card" aria-labelledby="landing-login-title">
         <div class="landing-login-brand">
-          <span class="brand-symbol"><i></i><i></i><i></i><i></i></span>
+          <svg class="landing-brand-mark" viewBox="0 0 36 36" aria-hidden="true" focusable="false">
+            <rect x="5.5" y="5.5" width="25" height="25" rx="7"></rect>
+            <path d="M12 24v-5m6 5V12m6 12v-8"></path>
+          </svg>
           <span>dinamicStation</span>
         </div>
-        <p class="landing-card-eyebrow">BIENVENIDO DE NUEVO</p>
-        <h2 id="landing-login-title">Inicia sesión</h2>
-        <p class="landing-card-description">Elige tu sucursal para continuar de forma segura.</p>
-        <form class="landing-login-form" @submit.prevent="login">
-          <div class="login-mode-switch" role="group" aria-label="Tipo de inicio de sesión">
+        <p class="landing-card-eyebrow">{{ authPanel === 'login' ? 'BIENVENIDO DE NUEVO' : 'ACCESO A DINAMICSTATION' }}</p>
+        <h2 id="landing-login-title">{{ authPanel === 'login' ? 'Inicia sesión' : authPanel === 'register' ? 'Crea tu organización' : authPanel === 'recover' ? 'Recuperar acceso' : 'Verificar correo' }}</h2>
+        <p class="landing-card-description">{{ authPanel === 'login' ? 'Ingresa con tu usuario o accede al punto de venta con tu PIN.' : 'Sigue los pasos para proteger el acceso a tu cuenta.' }}</p>
+        <form v-if="authPanel === 'login'" class="landing-login-form" @submit.prevent="login()">
+          <div v-if="!loginNeedsStoreSelection" class="login-mode-switch" role="group" aria-label="Tipo de inicio de sesión">
             <button type="button" :class="{ active: loginMode === 'account' }" @click="setLoginMode('account')">Usuario y contraseña</button>
             <button type="button" :class="{ active: loginMode === 'cashier-pin' }" @click="setLoginMode('cashier-pin')">Acceso rápido POS</button>
           </div>
-          <label>
-            <span>Sucursal</span>
-            <BackOfficeSearchSelect v-model.number="loginForm.storeId" name="storeId" required :disabled="publicStoresLoading || publicStores.length === 0" @change="loginStoreChanged">
+          <label v-if="loginNeedsStoreSelection">
+            <span>Sucursal autorizada</span>
+            <BackOfficeSearchSelect
+              v-model.number="loginForm.storeId"
+              name="storeId"
+              required
+              :disabled="loginAvailableStores.length === 0"
+              @change="loginStoreChanged"
+            >
               <option :value="null" disabled>Selecciona una sucursal</option>
-              <option v-for="store in publicStores" :key="store.id" :value="store.id">{{ store.name }}</option>
+              <option
+                v-for="store in loginAvailableStores"
+                :key="store.id"
+                :value="store.id"
+              >{{ store.name }}</option>
             </BackOfficeSearchSelect>
           </label>
+          <button v-if="loginNeedsStoreSelection" class="landing-recovery-link" type="button" @click="backToAccountCredentials">Volver a credenciales</button>
           <template v-if="loginMode === 'account'">
             <label>
               <span>Nombre de usuario</span>
-              <input v-model="loginForm.username" type="text" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+              <input v-model="loginForm.username" type="text" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required :readonly="loginNeedsStoreSelection">
             </label>
             <label>
               <span>Contraseña</span>
-              <input v-model="loginForm.password" type="password" name="password" autocomplete="current-password" required>
+              <input v-model="loginForm.password" type="password" name="password" autocomplete="current-password" required :readonly="loginNeedsStoreSelection">
             </label>
           </template>
           <template v-else>
             <label>
-              <span>Cajero</span>
-              <BackOfficeSearchSelect v-model.number="selectedPinCashierId" required :disabled="pinCashiersLoading || pinCashiers.length === 0" @change="clearCashierPin">
-                <option :value="null" disabled>Selecciona tu usuario</option>
-                <option v-for="cashier in pinCashiers" :key="cashier.id" :value="cashier.id">{{ cashier.name }}</option>
-              </BackOfficeSearchSelect>
+              <span>Nombre de usuario</span>
+              <input v-model="loginForm.username" type="text" name="pinUsername" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required :readonly="loginNeedsStoreSelection">
             </label>
             <label>
               <span>PIN de acceso al POS</span>
-              <input v-model="cashierPin" type="password" inputmode="none" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" readonly aria-label="PIN de acceso ingresado">
+              <input :value="cashierPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off" :readonly="loginNeedsStoreSelection" aria-label="PIN de acceso al POS" @input="updateCashierPin" required>
             </label>
             <div class="cashier-pin-pad" role="group" aria-label="Teclado numérico del PIN">
-              <button v-for="digit in ['1','2','3','4','5','6','7','8','9']" :key="digit" type="button" :disabled="cashierPin.length >= 6" @click="addCashierPinDigit(digit)">{{ digit }}</button>
-              <button class="pin-pad-utility" type="button" @click="clearCashierPin">Limpiar</button>
-              <button type="button" :disabled="cashierPin.length >= 6" @click="addCashierPinDigit('0')">0</button>
-              <button class="pin-pad-utility" type="button" aria-label="Borrar último dígito" @click="removeCashierPinDigit">Borrar</button>
+              <button v-for="digit in ['1','2','3','4','5','6','7','8','9']" :key="digit" type="button" :disabled="cashierPin.length >= 6 || loginNeedsStoreSelection" @click="addCashierPinDigit(digit)">{{ digit }}</button>
+              <button class="pin-pad-utility" type="button" :disabled="loginNeedsStoreSelection" @click="clearCashierPin">Limpiar</button>
+              <button type="button" :disabled="cashierPin.length >= 6 || loginNeedsStoreSelection" @click="addCashierPinDigit('0')">0</button>
+              <button class="pin-pad-utility" type="button" aria-label="Borrar último dígito" :disabled="loginNeedsStoreSelection" @click="removeCashierPinDigit">Borrar</button>
             </div>
-            <p class="pin-pad-hint">Ingresa de 4 a 6 dígitos y presiona «Entrar al punto de venta».</p>
-            <p v-if="pinCashiersLoading" class="landing-service-message" role="status">Cargando cajeros de la sucursal…</p>
-            <p v-else-if="pinCashiers.length === 0 && !loginError" class="landing-service-message" role="status">Configura un PIN de acceso en la cuenta del cajero para habilitar esta opción.</p>
+            <p class="pin-pad-hint">{{ loginNeedsStoreSelection ? 'El PIN fue validado. Selecciona la sucursal autorizada para continuar.' : 'Ingresa tu usuario y PIN de 4 a 6 dígitos usando el teclado o los botones.' }}</p>
           </template>
-          <p v-if="publicStoresLoading" class="landing-service-message" role="status">Conectando con el sistema…</p>
-          <p v-else-if="publicStoresError" class="landing-error" role="alert">{{ publicStoresError }}</p>
-          <p v-if="loginError" class="landing-error" role="alert">{{ loginError }}</p>
-          <button class="landing-submit" type="submit" :disabled="loginSubmitting || publicStoresLoading || publicStores.length === 0 || (loginMode === 'cashier-pin' && (pinCashiersLoading || pinCashiers.length === 0))">
-            {{ loginSubmitting ? 'Verificando acceso…' : loginMode === 'cashier-pin' ? 'Entrar al punto de venta' : 'Entrar a mi sucursal' }} <span aria-hidden="true">→</span>
+          <div v-if="loginError" class="landing-login-error-group">
+            <p class="landing-error" role="alert">{{ loginError }}</p>
+            <button
+              v-if="terminalLimitSessions.length > 0"
+              class="landing-terminal-sessions-toggle"
+              type="button"
+              :aria-expanded="showTerminalSessionOptions"
+              aria-controls="landing-terminal-sessions"
+              @click="showTerminalSessionOptions = !showTerminalSessionOptions"
+            >
+              {{ showTerminalSessionOptions ? 'Ocultar sesiones' : 'Cerrar otra sesión' }}
+            </button>
+          </div>
+          <div
+            v-if="showTerminalSessionOptions && terminalLimitSessions.length > 0"
+            id="landing-terminal-sessions"
+            class="landing-terminal-sessions"
+            role="group"
+            aria-label="Sesiones activas que puedes cerrar"
+          >
+            <p>Selecciona una sesión para cerrarla y continuar con este inicio de sesión:</p>
+            <div v-for="session in terminalLimitSessions" :key="session.id" class="landing-terminal-session-row">
+              <span>
+                <b>{{ session.displayName }}</b>
+                <small>{{ session.userName }} · {{ session.storeName || 'Sucursal' }}</small>
+                <small>Última actividad: {{ session.lastSeenAt ? new Date(session.lastSeenAt).toLocaleString('es-MX') : 'No disponible' }}</small>
+              </span>
+              <button
+                type="button"
+                :disabled="Boolean(terminalRevokingSessionId)"
+                @click="revokeTerminalAtLogin(session.id)"
+              >
+                {{ terminalRevokingSessionId === session.id ? 'Cerrando…' : 'Cerrar sesión' }}
+              </button>
+            </div>
+          </div>
+          <button class="landing-submit" type="submit" :disabled="loginSubmitting || (loginNeedsStoreSelection && loginAvailableStores.length === 0)">
+            {{ loginSubmitting ? 'Verificando acceso…' : loginMode === 'cashier-pin' ? loginNeedsStoreSelection ? 'Entrar al punto de venta' : 'Validar PIN y continuar' : loginNeedsStoreSelection ? 'Continuar a mi sucursal' : 'Iniciar sesión' }} <span aria-hidden="true">→</span>
           </button>
+          <template v-if="loginMode === 'account'">
+            <button class="landing-recovery-link" type="button" @click="openPasswordRecovery">¿Olvidaste tu contraseña?</button>
+            <button class="landing-recovery-link" type="button" @click="openEmailVerification">Verificar mi correo</button>
+            <button class="landing-recovery-link" type="button" @click="openRegistration">Crear una organización</button>
+          </template>
         </form>
+        <form v-else-if="authPanel === 'recover' && recoveryStep !== 'done'" class="landing-login-form" @submit.prevent="recoveryStep === 'request' ? requestPasswordRecovery() : resetPasswordWithRecoveryCode()">
+          <h3>Recuperar acceso</h3>
+          <label>
+            <span>Nombre de usuario</span>
+            <input v-model="recoveryForm.username" type="text" name="recoveryUsername" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required :readonly="recoveryStep === 'reset'">
+          </label>
+          <label>
+            <span>Correo registrado</span>
+            <input v-model="recoveryForm.email" type="email" name="recoveryEmail" autocomplete="email" maxlength="254" required :readonly="recoveryStep === 'reset'">
+          </label>
+          <template v-if="recoveryStep === 'reset'">
+            <label>
+              <span>Código de 6 dígitos</span>
+              <input v-model="recoveryForm.code" type="text" name="recoveryCode" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" required>
+            </label>
+            <label>
+              <span>Nueva contraseña</span>
+              <input v-model="recoveryForm.password" type="password" name="newPassword" minlength="12" maxlength="128" autocomplete="new-password" required>
+            </label>
+          </template>
+          <p v-if="recoveryMessage" class="landing-service-message" role="status">{{ recoveryMessage }}</p>
+          <p v-if="recoveryError" class="landing-error" role="alert">{{ recoveryError }}</p>
+          <button v-if="recoveryStep === 'request'" class="landing-submit" type="submit" :disabled="recoverySubmitting">
+            {{ recoverySubmitting ? 'Enviando…' : 'Enviar código' }} <span aria-hidden="true">→</span>
+          </button>
+          <button v-else class="landing-submit" type="submit" :disabled="recoverySubmitting">
+            {{ recoverySubmitting ? 'Guardando…' : 'Cambiar contraseña' }} <span aria-hidden="true">→</span>
+          </button>
+          <button class="landing-recovery-link" type="button" @click="returnToLogin">Volver a iniciar sesión</button>
+        </form>
+        <div v-else-if="authPanel === 'recover'" class="landing-login-form">
+          <h3>Contraseña actualizada</h3>
+          <p class="landing-service-message" role="status">{{ recoveryMessage }}</p>
+          <button class="landing-submit" type="button" @click="closePasswordRecovery">Volver a iniciar sesión</button>
+        </div>
+        <form v-else-if="authPanel === 'register'" class="landing-login-form" @submit.prevent="registrationStep === 'details' ? submitRegistration() : verifyRegistration()">
+          <template v-if="registrationStep === 'details'">
+            <label><span>Tu nombre</span><input v-model="registrationForm.name" type="text" maxlength="80" autocomplete="name" required></label>
+            <label><span>Nombre de la organización</span><input v-model="registrationForm.organizationName" type="text" maxlength="160" autocomplete="organization" required></label>
+            <label><span>Nombre de usuario</span><input v-model="registrationForm.username" type="text" minlength="3" maxlength="32" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+            <label><span>Correo electrónico</span><input v-model="registrationForm.email" type="email" maxlength="254" autocomplete="email" required></label>
+            <label><span>Contraseña (mínimo 12 caracteres)</span><input v-model="registrationForm.password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+            <label><span>Confirmar contraseña</span><input v-model="registrationForm.confirmPassword" type="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+            <button class="landing-submit" type="submit" :disabled="registrationSubmitting">
+              {{ registrationSubmitting ? 'Enviando código…' : 'Crear cuenta y enviar código' }} <span aria-hidden="true">→</span>
+            </button>
+          </template>
+          <template v-else>
+            <p>Enviaremos un código de seis dígitos a <b>{{ registrationForm.email }}</b>. Al verificarlo se creará tu organización y su primera sucursal.</p>
+            <label><span>Código de verificación</span><input v-model="registrationForm.code" type="text" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" required></label>
+            <button class="landing-submit" type="submit" :disabled="registrationSubmitting">
+              {{ registrationSubmitting ? 'Verificando…' : 'Verificar y crear organización' }} <span aria-hidden="true">→</span>
+            </button>
+            <button class="landing-recovery-link" type="button" :disabled="registrationSubmitting" @click="resendRegistrationCode">Reenviar código</button>
+          </template>
+          <p v-if="registrationMessage" class="landing-service-message" role="status">{{ registrationMessage }}</p>
+          <p v-if="registrationError" class="landing-error" role="alert">{{ registrationError }}</p>
+          <button class="landing-recovery-link" type="button" @click="returnToLogin">Volver a iniciar sesión</button>
+        </form>
+        <form v-else-if="authPanel === 'verify-email' && emailVerificationStep !== 'done'" class="landing-login-form" @submit.prevent="emailVerificationStep === 'request' ? requestEmailVerification() : confirmEmailVerification()">
+          <template v-if="emailVerificationStep === 'request'">
+            <label><span>Nombre de usuario</span><input v-model="emailVerificationForm.username" type="text" maxlength="32" autocomplete="username" autocapitalize="none" required></label>
+            <label><span>Correo registrado</span><input v-model="emailVerificationForm.email" type="email" maxlength="254" autocomplete="email" required></label>
+            <button class="landing-submit" type="submit" :disabled="emailVerificationSubmitting">
+              {{ emailVerificationSubmitting ? 'Solicitando…' : 'Enviar código de verificación' }} <span aria-hidden="true">→</span>
+            </button>
+          </template>
+          <template v-else>
+            <label><span>Código de verificación</span><input v-model="emailVerificationForm.code" type="text" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" required></label>
+            <button class="landing-submit" type="submit" :disabled="emailVerificationSubmitting">
+              {{ emailVerificationSubmitting ? 'Verificando…' : 'Verificar correo' }} <span aria-hidden="true">→</span>
+            </button>
+          </template>
+          <p v-if="emailVerificationMessage" class="landing-service-message" role="status">{{ emailVerificationMessage }}</p>
+          <p v-if="emailVerificationError" class="landing-error" role="alert">{{ emailVerificationError }}</p>
+          <button class="landing-recovery-link" type="button" @click="returnToLogin">Volver a iniciar sesión</button>
+        </form>
+        <div v-else-if="authPanel === 'verify-email'" class="landing-login-form">
+          <h3>Correo verificado</h3>
+          <p class="landing-service-message" role="status">{{ emailVerificationMessage }}</p>
+          <button class="landing-submit" type="button" @click="returnToLogin">Volver a iniciar sesión</button>
+        </div>
         <p class="landing-secure-note"><span>●</span> Tu sesión está protegida y es privada.</p>
       </section>
     </div>
 
+    <template v-if="!isLoginView">
     <section class="landing-capability-strip" aria-label="Funciones principales">
       <div><span>01</span><b>Punto de venta</b><small>Ventas, recibos y reembolsos</small></div>
       <div><span>02</span><b>Control de inventario</b><small>Existencias y abastecimiento</small></div>
@@ -9044,6 +10270,62 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <section id="landing-hardware" class="landing-hardware-section" aria-labelledby="landing-hardware-title">
+      <header class="landing-hardware-heading">
+        <p class="landing-section-eyebrow">EQUIPOS PARA TU PUNTO DE VENTA</p>
+        <h2 id="landing-hardware-title">Impresoras para cada tipo de operación</h2>
+        <p>Compara modelos de mostrador y portátiles, y revisa sus opciones de conexión antes de elegir.</p>
+      </header>
+      <div class="landing-hardware-featured">
+        <article v-for="printer in landingFeaturedPrinters" :key="printer.name" class="landing-hardware-card">
+          <div class="landing-hardware-art" :class="{ 'is-portable': printer.format === 'Portátil' }">
+            <svg v-if="printer.format === 'Portátil'" viewBox="0 0 180 110" aria-hidden="true">
+              <path class="hardware-paper" d="M75 10h30v30H75z"></path>
+              <path class="hardware-paper-lines" d="M81 19h18m-18 7h18"></path>
+              <rect class="hardware-device" x="63" y="34" width="54" height="65" rx="13"></rect>
+              <rect class="hardware-slot" x="72" y="44" width="36" height="5" rx="2.5"></rect>
+              <circle class="hardware-button" cx="90" cy="85" r="4"></circle>
+            </svg>
+            <svg v-else viewBox="0 0 180 110" aria-hidden="true">
+              <path class="hardware-paper" d="M73 8h34v34H73z"></path>
+              <path class="hardware-paper-lines" d="M80 18h20m-20 8h20m-20 8h14"></path>
+              <rect class="hardware-device" x="28" y="38" width="124" height="60" rx="12"></rect>
+              <rect class="hardware-slot" x="48" y="49" width="84" height="7" rx="3.5"></rect>
+              <circle class="hardware-button" cx="137" cy="71" r="4"></circle>
+              <path class="hardware-base" d="M43 83h94"></path>
+            </svg>
+            <span>{{ printer.format === "Portátil" ? "DISEÑO PORTÁTIL" : "EQUIPO DE MOSTRADOR" }}</span>
+          </div>
+          <div class="landing-hardware-card-copy">
+            <h3>{{ printer.name }}</h3>
+            <p>{{ printer.summary }}</p>
+            <div class="landing-hardware-connections" aria-label="Conexiones indicadas en la referencia">
+              <span v-for="connection in printer.connections" :key="connection">{{ connection }}</span>
+            </div>
+          </div>
+        </article>
+      </div>
+      <details class="landing-hardware-catalog">
+        <summary>Consultar los {{ landingPrinterCatalog.length }} modelos de referencia y sus conexiones</summary>
+        <p class="landing-hardware-catalog-note">Los nombres y las interfaces se muestran como referencia del catálogo externo. La disponibilidad puede cambiar según modelo, sistema operativo y versión.</p>
+        <div class="landing-hardware-catalog-grid">
+          <article v-for="printer in landingPrinterCatalog" :key="printer.name">
+            <div><strong>{{ printer.name }}</strong><small>{{ printer.format }}</small></div>
+            <div class="landing-hardware-connections">
+              <span v-for="connection in printer.connections" :key="connection">{{ connection }}</span>
+            </div>
+          </article>
+        </div>
+      </details>
+      <div class="landing-hardware-disclaimer">
+        <p><strong>Antes de comprar:</strong> estos modelos e interfaces son una referencia publicada por Loyverse, no una certificación de compatibilidad con dinamicStation. Confirma la compatibilidad del modelo exacto, su conexión, el sistema operativo y el controlador para tu instalación.</p>
+        <div>
+          <a href="https://loyverse.com/hardware" target="_blank" rel="noopener noreferrer">Referencia de hardware <span aria-hidden="true">↗</span></a>
+          <a href="https://help.loyverse.com/help/supported-printers" target="_blank" rel="noopener noreferrer">Guía de impresoras y conexiones <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+    </section>
+
     <section id="landing-businesses" class="landing-business-section">
       <div class="landing-section-heading">
         <p class="landing-section-eyebrow">DISEÑADO PARA NEGOCIOS COMO EL TUYO</p>
@@ -9098,15 +10380,24 @@ onBeforeUnmount(() => {
       <a href="#top" class="landing-back-to-top">Volver arriba ↑</a>
       <span><i class="landing-status-dot" :class="{ offline: !serviceOnline }"></i>{{ serviceOnline ? 'Servicio disponible' : 'Verificando servicio' }}</span>
     </footer>
+    </template>
   </main>
 
   <div v-else class="app-shell" :class="{ 'cashier-pos-mode': authUser?.posMode }">
-    <aside id="main-sidebar" class="sidebar" :class="{ open: sidebarOpen }">
+    <aside v-if="!subscriptionRequired" id="main-sidebar" class="sidebar" :class="{ open: sidebarOpen }">
       <button class="app-brand" type="button" @click="sidebarOpen = false" aria-label="dinamicStation">
         <span class="brand-symbol" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
         <span class="brand-copy"><b>dinamicStation</b><small>Gestión de sucursal</small></span>
       </button>
       <nav class="side-nav" aria-label="Navegación del punto de venta">
+        <div v-if="authUser?.isSuperadmin" class="side-nav-group">
+          <span class="side-nav-label">PLATAFORMA</span>
+          <button class="side-link" aria-label="Superadministrador" title="Superadministrador" :class="{ active: activeView === 'superadmin' }" type="button" @click="selectView('superadmin')"><span class="nav-icon back-office-nav-icon"></span><span>Superadministrador</span></button>
+        </div>
+        <div v-if="authUser?.organization && !saasPlanViewHidden" class="side-nav-group">
+          <span class="side-nav-label">CUENTA</span>
+          <button class="side-link" aria-label="Planes y facturación" title="Planes y facturación" :class="{ active: activeView === 'subscription' }" type="button" @click="openSaasPlans"><span class="nav-icon back-office-nav-icon"></span><span>Planes y facturación</span></button>
+        </div>
         <div v-if="workspaceAccess.posAccess" class="side-nav-group">
           <span class="side-nav-label">VENTAS Y CAJA</span>
           <button class="side-link" aria-label="Punto de venta" title="Punto de venta" :class="{ active: activeView === 'pos' }" type="button" @click="selectView('pos')"><span class="nav-icon pos-nav-icon"></span><span>Punto de venta</span></button>
@@ -9152,14 +10443,52 @@ onBeforeUnmount(() => {
       </div>
     </aside>
     <button
-      v-if="sidebarOpen"
+      v-if="sidebarOpen && !subscriptionRequired"
       class="mobile-sidebar-backdrop"
       type="button"
       aria-label="Cerrar menú de navegación"
       @click="sidebarOpen = false"
     ></button>
 
-    <main v-if="workspaceAccess.posAccess || workspaceAccess.backOfficeAccess" class="pos-app">
+    <main v-if="subscriptionRequired" class="subscription-required-page">
+      <section class="subscription-required-card" aria-labelledby="subscription-required-title">
+        <div class="subscription-required-brand">dinamicStation <span>SAAS</span></div>
+        <p class="subscription-required-eyebrow">CUENTA · {{ authUser?.organization?.name || "Organización" }}</p>
+        <h1 id="subscription-required-title">Activa el acceso de tu organización</h1>
+        <p v-if="authUser?.subscription?.status === 'expired'">
+          No hay una suscripción activa para esta cuenta. Selecciona un plan para continuar con el POS y el Back Office.
+        </p>
+        <p v-else>
+          La suscripción de esta organización no está activa. El administrador puede iniciar una prueba o completar el pago.
+        </p>
+        <label class="subscription-required-plan">
+          <span>Plan</span>
+          <select v-model="saasPlanSelection" :disabled="saasBillingLoading || saasPlans.length === 0">
+            <option v-for="plan in saasPlans" :key="plan.id" :value="plan.id">
+              {{ plan.nombre }} · {{ plan.precio === null ? "Precio empresarial" : `${money(plan.precio, "MXN")} / mes` }}
+            </option>
+          </select>
+        </label>
+        <div v-if="saasPlans.find(plan => plan.id === saasPlanSelection)" class="subscription-required-description">
+          {{ saasPlans.find(plan => plan.id === saasPlanSelection)?.descripcion }}
+        </div>
+        <p v-if="saasBillingError" class="subscription-required-error" role="alert">{{ saasBillingError }}</p>
+        <div v-if="authUser?.organization?.role === 'admin'" class="subscription-required-actions">
+          <button type="button" class="primary-button" :disabled="saasBillingLoading || !saasPlanSelection" @click="startSaasTrial">
+            {{ saasBillingLoading ? "Procesando…" : "Iniciar prueba de 14 días" }}
+          </button>
+          <button type="button" class="secondary-button" :disabled="saasBillingLoading || !saasPlanSelection" @click="startSaasCheckout">
+            Continuar al pago
+          </button>
+        </div>
+        <p v-else class="subscription-required-member">
+          Contacta al administrador de tu organización para activar o renovar la suscripción.
+        </p>
+        <button type="button" class="subscription-required-logout" @click="logout">Cerrar sesión</button>
+      </section>
+    </main>
+
+    <main v-else-if="activeView === 'subscription' || workspaceAccess.posAccess || workspaceAccess.backOfficeAccess" class="pos-app">
       <header class="pos-header">
         <button class="mobile-menu" type="button" @click="sidebarOpen = !sidebarOpen" :aria-expanded="sidebarOpen" aria-controls="main-sidebar" :aria-label="sidebarOpen ? 'Cerrar menú' : 'Abrir menú'">☰</button>
         <div class="header-title"><h1>{{
@@ -9175,6 +10504,7 @@ onBeforeUnmount(() => {
           activeView === 'shifts' ? 'Turnos de caja' :
           activeView === 'backups' ? 'Administración de respaldos' :
           activeView === 'settings' ? 'Configuración del sistema' :
+          activeView === 'superadmin' ? 'Consola de superadministrador' :
           activeView === 'forecasts' ? 'Métricas predictivas' :
           activeView === 'back-office' ? 'Back Office' :
           activeView === 'print-downloads' ? 'Instaladores de impresión' : activeView === 'backoffice-ai' ? 'IA Back Office' : 'Asistente de IA'
@@ -9279,6 +10609,64 @@ onBeforeUnmount(() => {
       </header>
 
       <section class="pos-content">
+        <section v-if="activeView === 'subscription' && !saasPlanViewHidden" class="management-panel saas-plan-page" aria-labelledby="saas-plan-page-title">
+          <header class="saas-plan-page-header">
+            <div>
+              <p>CUENTA · {{ authUser?.organization?.name || "Organización" }}</p>
+              <h2 id="saas-plan-page-title">Planes y facturación</h2>
+            </div>
+            <button type="button" class="secondary-button" @click="closeSaasPlans">Volver</button>
+          </header>
+          <p class="saas-plan-page-intro">Consulta los planes disponibles y administra la suscripción de tu organización.</p>
+          <p v-if="saasBillingError" class="subscription-required-error" role="alert">{{ saasBillingError }}</p>
+          <div v-if="saasPlans.length" class="saas-plan-cards">
+            <button
+              v-for="plan in saasPlans"
+              :key="plan.id"
+              type="button"
+              class="saas-plan-card"
+              :class="{ current: authUser?.subscription?.plan?.id === plan.id, selected: saasPlanSelection === plan.id }"
+              :aria-pressed="saasPlanSelection === plan.id"
+              @click="saasPlanSelection = plan.id"
+            >
+              <span v-if="authUser?.subscription?.plan?.id === plan.id" class="saas-current-plan">Plan actual</span>
+              <h3>{{ plan.nombre }}</h3>
+              <p>{{ plan.descripcion }}</p>
+              <strong>{{ plan.precio === null ? "Precio empresarial" : `${money(plan.precio, plan.moneda === "USD" ? "USD" : "MXN")} / ${plan.intervalo === "year" ? "año" : "mes"}` }}</strong>
+            </button>
+          </div>
+          <p v-else-if="saasBillingLoading" class="saas-plan-page-intro" role="status">Cargando planes disponibles…</p>
+          <p v-else class="saas-plan-page-intro" role="status">No hay planes disponibles en este momento.</p>
+          <div class="saas-plan-management">
+            <div>
+              <h3>{{ authUser?.subscription?.billing_portal_available ? "Administrar suscripción" : "Contratar el plan seleccionado" }}</h3>
+              <p v-if="authUser?.subscription?.billing_portal_available">La gestión de pagos y cambios de plan se realiza de forma segura en Stripe.</p>
+              <p v-else-if="authUser?.subscription?.can_checkout">Esta suscripción no tiene un vínculo con Stripe. Puedes seleccionar el plan y contratarlo mediante Checkout.</p>
+              <p v-else>Esta suscripción no está vinculada a Stripe. Contacta al administrador de la plataforma para habilitar la facturación.</p>
+            </div>
+            <button
+              v-if="authUser?.organization?.role === 'admin' && authUser?.subscription?.billing_portal_available"
+              type="button"
+              class="primary-button"
+              :disabled="saasBillingLoading"
+              @click="openSaasBillingPortal"
+            >
+              {{ saasBillingLoading ? "Abriendo Stripe…" : "Gestionar plan en Stripe" }}
+            </button>
+            <button
+              v-else-if="authUser?.organization?.role === 'admin' && authUser?.subscription?.can_checkout"
+              type="button"
+              class="primary-button"
+              :disabled="saasBillingLoading || !saasPlanSelection"
+              @click="startSaasCheckout"
+            >
+              {{ saasBillingLoading ? "Preparando pago…" : "Continuar al pago" }}
+            </button>
+            <p v-else-if="authUser?.organization?.role !== 'admin'" class="subscription-required-member">Solo el administrador de la organización puede gestionar la facturación.</p>
+          </div>
+          <p class="saas-plan-page-note">Los cambios de una suscripción ya vinculada dependen de la configuración de Billing Portal de Stripe. Las suscripciones locales sin vínculo con Stripe pueden contratarse desde aquí mediante Checkout.</p>
+        </section>
+
         <BackOfficeView
           v-if="activeView === 'back-office'"
           :local-ai-available="localAiAvailable"
@@ -9325,6 +10713,9 @@ onBeforeUnmount(() => {
           :pos-sessions-loading="posSessionsLoading"
           :pos-sessions-action-loading="posSessionsActionLoading"
           :pos-sessions-error="posSessionsError"
+          :can-manage-demo-products="authUser?.isSuperadmin === true || (authUser?.role === 'admin' && authUser.organization?.role !== 'member')"
+          :demo-products-action-loading="demoProductsActionLoading"
+          :demo-products-action-error="demoProductsActionError"
           :is-admin="authUser?.role === 'admin'"
           :can-manage-employees="canPerformAction('manage_employees')"
           :user-permissions="currentActionPermissions"
@@ -9383,6 +10774,7 @@ onBeforeUnmount(() => {
           @configure-loyalty="openLoyaltyConfig"
           @view-customer-loyalty="loadCustomerLoyaltyHistory"
           @clear-customer-loyalty="clearLoyaltyHistory"
+          @clear-demo-products="clearDemoProducts"
           @create-store="editStore"
           @edit-store="editStore"
           @archive-store="archiveStore"
@@ -10059,6 +11451,105 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-else class="empty-management compact">Todavía no hay ejecuciones registradas.</div>
+          </section>
+        </div>
+
+        <div v-if="activeView === 'superadmin' && authUser?.isSuperadmin" class="management-panel superadmin-console">
+          <header class="superadmin-header">
+            <div><p>CONTROL GLOBAL SAAS</p><h2>Superadministrador</h2><span>{{ superadminStatus?.superadmin || authUser.username }}</span></div>
+            <button type="button" class="secondary-button" :disabled="superadminLoading" @click="loadSuperadminConsole">{{ superadminLoading ? 'Actualizando…' : 'Actualizar datos' }}</button>
+          </header>
+          <p v-if="superadminError" class="superadmin-alert" role="alert">{{ superadminError }}</p>
+          <nav class="superadmin-tabs" aria-label="Secciones SaaS">
+            <button type="button" :class="{ active: superadminTab === 'overview' }" @click="superadminTab = 'overview'">Resumen</button>
+            <button type="button" :class="{ active: superadminTab === 'accounts' }" @click="superadminTab = 'accounts'">Cuentas <b>{{ superadminStatus?.accounts ?? 0 }}</b></button>
+            <button type="button" :class="{ active: superadminTab === 'plans' }" @click="superadminTab = 'plans'">Planes <b>{{ superadminPlans.length }}</b></button>
+            <button type="button" :class="{ active: superadminTab === 'subscriptions' }" @click="superadminTab = 'subscriptions'">Suscripciones <b>{{ superadminStatus?.subscriptions ?? 0 }}</b></button>
+          </nav>
+
+          <section v-if="superadminTab === 'overview'" class="superadmin-overview">
+            <div class="superadmin-metrics">
+              <button type="button" @click="superadminTab = 'accounts'"><span>SA</span><small>CUENTAS SAAS</small><strong>{{ superadminStatus?.accounts ?? 0 }}</strong><i>›</i></button>
+              <button type="button" @click="superadminTab = 'subscriptions'"><span>SU</span><small>SUSCRIPCIONES</small><strong>{{ superadminStatus?.subscriptions ?? 0 }}</strong><i>›</i></button>
+              <button type="button" @click="superadminTab = 'subscriptions'"><span>OK</span><small>ACTIVAS</small><strong>{{ superadminStatus?.active_subscriptions ?? 0 }}</strong><i>›</i></button>
+            </div>
+            <div class="superadmin-overview-grid">
+              <article class="superadmin-card"><header><div><p>Actividad reciente</p><h3>Cuentas SaaS</h3></div></header>
+                <div v-if="superadminAccounts.length" class="superadmin-record-list">
+                  <button v-for="account in superadminAccounts.slice(0, 5)" :key="account.id" type="button" @click="superadminTab = 'accounts'; editSuperadminAccount(account)">
+                    <span class="superadmin-avatar">{{ account.name.charAt(0).toUpperCase() }}</span><span><b>{{ account.name }}</b><small>{{ account.owner_name }} · {{ account.owner_username }} · {{ account.tenant_role === 'admin' ? 'Administrador' : 'Sin administrador' }} · {{ account.store_count }} sucursales</small></span><em :class="{ suspended: account.status === 'suspended' }">{{ account.status }}</em>
+                  </button>
+                </div><p v-else class="superadmin-empty">No hay cuentas SaaS registradas.</p>
+              </article>
+              <article class="superadmin-card"><header><div><p>Catálogo</p><h3>Planes comerciales</h3></div></header>
+                <div v-if="superadminPlans.length" class="superadmin-plan-list">
+                  <button v-for="plan in superadminPlans.slice(0, 5)" :key="plan.id" type="button" @click="superadminTab = 'plans'; editSuperadminPlan(plan)">
+                    <span><b>{{ plan.name }}</b><small>{{ plan.code }}</small></span><strong>{{ plan.amount === null ? 'Cotización' : `${plan.amount} MXN` }}</strong>
+                  </button>
+                </div><p v-else class="superadmin-empty">No hay planes registrados.</p>
+              </article>
+            </div>
+          </section>
+
+          <section v-if="superadminTab === 'accounts'" class="superadmin-section">
+            <div class="superadmin-section-grid">
+              <form class="superadmin-card superadmin-form" @submit.prevent="saveSuperadminAccount">
+                <header><div><p>{{ superadminAccountForm.id === null ? 'Nueva cuenta' : `Cuenta #${superadminAccountForm.id}` }}</p><h3>{{ superadminAccountForm.id === null ? 'Crear cuenta SaaS' : 'Editar cuenta SaaS' }}</h3></div></header>
+                <label v-if="superadminAccountForm.id === null">Usuario propietario<BackOfficeSearchSelect v-model="superadminAccountForm.ownerUserId"><option :value="null">Selecciona un usuario</option><option v-for="user in superadminUsers" :key="user.id" :value="user.id">{{ user.name }} · {{ user.username }}</option></BackOfficeSearchSelect></label>
+                <label>Nombre comercial<input v-model="superadminAccountForm.name" type="text" maxlength="160" placeholder="Ej. Panadería Central"></label>
+                <label>Estado<BackOfficeSearchSelect v-model="superadminAccountForm.status"><option value="active">Activa</option><option value="suspended">Suspendida</option></BackOfficeSearchSelect></label>
+                <div class="superadmin-form-actions"><button type="submit" class="primary-button" :disabled="superadminLoading">{{ superadminAccountForm.id === null ? 'Crear cuenta' : 'Guardar cambios' }}</button><button v-if="superadminAccountForm.id !== null" type="button" class="secondary-button" @click="resetSuperadminAccountForm">Cancelar</button></div>
+              </form>
+              <article class="superadmin-card superadmin-list-card"><header><div><p>Directorio</p><h3>Cuentas SaaS</h3></div><span>{{ superadminAccounts.length }}</span></header>
+                <div v-if="superadminAccounts.length" class="superadmin-record-list">
+                  <article v-for="account in superadminAccounts" :key="account.id" class="superadmin-record">
+                    <span class="superadmin-avatar">{{ account.name.charAt(0).toUpperCase() }}</span><span><b>{{ account.name }}</b><small>{{ account.owner_name }} · {{ account.owner_username }} · {{ account.tenant_role === 'admin' ? 'Administrador' : 'Sin administrador' }} · {{ account.store_count }} sucursales</small></span><em :class="{ suspended: account.status === 'suspended' }">{{ account.status }}</em>
+                    <div><button type="button" @click="editSuperadminAccount(account)">Editar</button><button type="button" :disabled="superadminLoading || account.status === 'suspended'" @click="deleteSuperadminAccount(account.id)">Suspender</button></div>
+                  </article>
+                </div><p v-else class="superadmin-empty">No hay cuentas SaaS registradas.</p>
+              </article>
+            </div>
+          </section>
+
+          <section v-if="superadminTab === 'plans'" class="superadmin-section">
+            <div class="superadmin-section-grid">
+              <form class="superadmin-card superadmin-form" @submit.prevent="saveSuperadminPlan">
+                <header><div><p>Catálogo comercial</p><h3>{{ superadminPlans.some(plan => plan.code === superadminPlanForm.code) ? 'Editar plan' : 'Crear plan' }}</h3></div></header>
+                <label>Código<input v-model="superadminPlanForm.code" type="text" maxlength="80" pattern="[a-z0-9_-]+" placeholder="starter" :disabled="superadminPlans.some(plan => plan.code === superadminPlanForm.code)"></label>
+                <label>Nombre<input v-model="superadminPlanForm.name" type="text" maxlength="160" placeholder="Starter"></label>
+                <label>Descripción<input v-model="superadminPlanForm.description" type="text" maxlength="500" placeholder="Descripción comercial"></label>
+                <label>Precio mensual MXN<input v-model.number="superadminPlanForm.amount" type="number" min="0" step="0.01" placeholder="249"></label>
+                <label>Estado<BackOfficeSearchSelect v-model="superadminPlanForm.status"><option value="active">Activo</option><option value="draft">Borrador</option><option value="archived">Archivado</option></BackOfficeSearchSelect></label>
+                <div class="superadmin-form-actions"><button type="submit" class="primary-button" :disabled="superadminLoading">Guardar plan</button><button type="button" class="secondary-button" @click="resetSuperadminPlanForm">Limpiar</button></div>
+              </form>
+              <article class="superadmin-card superadmin-list-card"><header><div><p>Oferta disponible</p><h3>Planes comerciales</h3></div><span>{{ superadminPlans.length }}</span></header>
+                <div v-if="superadminPlans.length" class="superadmin-plan-list large">
+                  <article v-for="plan in superadminPlans" :key="plan.id" class="superadmin-plan-row"><span class="superadmin-plan-code">{{ plan.code.slice(0, 2).toUpperCase() }}</span><span><b>{{ plan.name }}</b><small>{{ plan.description || 'Sin descripción' }}</small></span><strong>{{ plan.amount === null ? 'Cotización' : `${plan.amount} MXN` }}</strong><em :class="{ suspended: plan.status !== 'active' }">{{ plan.status }}</em><div><button type="button" @click="editSuperadminPlan(plan)">Editar</button><button type="button" :disabled="superadminLoading || plan.status === 'archived'" @click="deleteSuperadminPlan(plan.code)">Archivar</button></div></article>
+                </div><p v-else class="superadmin-empty">No hay planes registrados.</p>
+              </article>
+            </div>
+          </section>
+
+          <section v-if="superadminTab === 'subscriptions'" class="superadmin-section">
+            <div class="superadmin-section-grid">
+              <form class="superadmin-card superadmin-form" @submit.prevent="saveSuperadminSubscription">
+                <header><div><p>{{ superadminSubscriptionForm.id === null ? 'Nueva suscripción' : `Suscripción #${superadminSubscriptionForm.id}` }}</p><h3>{{ superadminSubscriptionForm.id === null ? 'Crear contrato' : 'Editar contrato' }}</h3></div></header>
+                <label>Cuenta<BackOfficeSearchSelect v-model="superadminSubscriptionForm.accountId"><option :value="null">Selecciona una cuenta</option><option v-for="account in superadminAccounts" :key="account.id" :value="account.id">{{ account.name }} · #{{ account.id }}</option></BackOfficeSearchSelect></label>
+                <label>Plan<BackOfficeSearchSelect v-model="superadminSubscriptionForm.planCode"><option value="">Selecciona un plan</option><option v-for="plan in superadminPlans.filter(item => item.status === 'active')" :key="plan.code" :value="plan.code">{{ plan.name }}</option></BackOfficeSearchSelect></label>
+                <label>Estado<BackOfficeSearchSelect v-model="superadminSubscriptionForm.status"><option value="trialing">Prueba</option><option value="active">Activa</option><option value="past_due">Pago vencido</option><option value="grace_period">Periodo de gracia</option><option value="canceled">Cancelada</option><option value="expired">Expirada</option><option value="incomplete">Incompleta</option><option value="suspended">Suspendida</option></BackOfficeSearchSelect></label>
+                <label>Fin del periodo<input v-model="superadminSubscriptionForm.currentPeriodEnd" type="datetime-local"></label>
+                <label class="backup-enabled"><input v-model="superadminSubscriptionForm.cancelAtPeriodEnd" type="checkbox"><span>Cancelar al finalizar el periodo</span></label>
+                <div class="superadmin-form-actions"><button type="submit" class="primary-button" :disabled="superadminLoading">{{ superadminSubscriptionForm.id === null ? 'Crear suscripción' : 'Guardar cambios' }}</button><button v-if="superadminSubscriptionForm.id !== null" type="button" class="secondary-button" @click="resetSuperadminSubscriptionForm">Cancelar</button></div>
+              </form>
+              <article class="superadmin-card superadmin-list-card"><header><div><p>Contratos vigentes</p><h3>Suscripciones</h3></div><span>{{ superadminSubscriptions.length }}</span></header>
+                <div v-if="superadminSubscriptions.length" class="superadmin-record-list">
+                  <article v-for="subscription in superadminSubscriptions" :key="subscription.id" class="superadmin-subscription-row">
+                    <span class="superadmin-avatar">{{ (subscription.account_name || 'C').charAt(0).toUpperCase() }}</span><span><b>{{ subscription.account_name || `Cuenta #${subscription.account_id}` }}</b><small>{{ subscription.plan_name || subscription.plan_code }}</small></span><em :class="{ suspended: subscription.status === 'suspended' || subscription.status === 'canceled' || subscription.status === 'expired' }">{{ subscription.status }}</em><small v-if="subscription.current_period_end">{{ formatDate(subscription.current_period_end) }}</small>
+                    <div><button type="button" @click="editSuperadminSubscription(subscription)">Editar</button><button v-if="subscription.status !== 'suspended' && subscription.status !== 'canceled'" type="button" :disabled="superadminLoading" @click="setSuperadminSubscriptionState(subscription.id, 'suspend')">Suspender</button><button v-else type="button" :disabled="superadminLoading" @click="setSuperadminSubscriptionState(subscription.id, 'reactivate')">Reactivar</button><button type="button" :disabled="superadminLoading || subscription.status === 'canceled'" @click="deleteSuperadminSubscription(subscription.id)">Cancelar</button></div>
+                  </article>
+                </div><p v-else class="superadmin-empty">No hay suscripciones registradas.</p>
+              </article>
+            </div>
           </section>
         </div>
 
@@ -10753,6 +12244,10 @@ onBeforeUnmount(() => {
       <div class="form-grid">
         <label><span>Nombre completo</span><input v-model="employeeForm.name" type="text" maxlength="80" autocomplete="name" required></label>
         <label><span>Nombre de usuario</span><input v-model="employeeForm.username" type="text" maxlength="32" autocomplete="username" required></label>
+        <label><span>Correo para recuperación (opcional)</span><input v-model="employeeForm.email" type="email" maxlength="254" autocomplete="email"></label>
+        <p v-if="employeeForm.id && employeeForm.email" class="landing-service-message" role="status">
+          {{ employeeForm.email === employeeForm.initialEmail && employeeForm.emailVerifiedAt ? 'Correo verificado.' : 'Correo sin verificar. El empleado puede solicitar el código desde el inicio de sesión; cambiar esta dirección reiniciará la verificación.' }}
+        </p>
         <label v-if="authUser?.role === 'admin'">
           <span>Perfil de acceso</span>
           <BackOfficeSearchSelect
@@ -10772,7 +12267,7 @@ onBeforeUnmount(() => {
           </BackOfficeSearchSelect>
         </label>
         <label v-else><span>Perfil de acceso</span><input type="text" :value="employeeAccessRoleLabel()" disabled></label>
-        <label><span>{{ employeeForm.id ? 'Nueva contraseña (opcional)' : 'Contraseña' }}</span><input v-model="employeeForm.password" type="password" minlength="12" maxlength="128" :required="!employeeForm.id" autocomplete="new-password"></label>
+        <label><span>{{ employeeForm.id ? 'Nueva contraseña (opcional, mínimo 4 caracteres)' : 'Contraseña (mínimo 4 caracteres)' }}</span><input v-model="employeeForm.password" type="password" minlength="4" maxlength="128" :required="!employeeForm.id" autocomplete="new-password"></label>
         <label><span>PIN de descuento (opcional)</span><input v-model="employeeForm.pin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="off"></label>
         <small>El PIN se almacena protegido con hash y autoriza descuentos restringidos. Si editas el empleado y lo dejas vacío, conserva el PIN actual.</small>
         <label v-if="employeeForm.role === 'cashier' && !(employeeForm.id && employeeForm.loginPinConfigured && employeeForm.clearLoginPin)"><span>PIN de acceso al POS (opcional)</span><input v-model="employeeForm.loginPin" type="password" inputmode="numeric" pattern="[0-9]{4,6}" minlength="4" maxlength="6" autocomplete="new-password"></label>
@@ -11276,32 +12771,45 @@ onBeforeUnmount(() => {
 
         <section class="split-payment-panel">
           <div class="split-payment-heading">
-            <div><h3>Pago dividido</h3><p>Combina varias formas de pago si lo necesitas.</p></div>
+            <div><h3>Pago dividido</h3><p>Opcional: combina varias formas de pago.</p></div>
             <div class="split-payment-total"><span>Asignado en {{ systemCurrency }}</span><strong>{{ money(splitPaymentSum) }} <small>/ {{ money(total) }}</small></strong></div>
           </div>
-          <div class="split-payment-actions">
-            <button v-for="method in enabledPaymentMethodOptions" :key="method.code" type="button" class="split-add-button" @click="addSplitPayment(method.code)"><span aria-hidden="true">＋</span> {{ paymentLabel(method.code) }}</button>
-          </div>
-          <div v-if="splitPayments.length" class="split-payment-list">
-            <div v-for="(payment, index) in splitPayments" :key="index" class="split-payment-row">
-              <div class="split-payment-method">
-                <span class="split-payment-symbol">{{ payment.method === 'Cash' ? '$' : payment.method === 'Card' ? '▰' : '•••' }}</span>
-                <b>{{ paymentLabel(payment.method) }}</b>
+          <button
+            v-if="splitPayments.length === 0"
+            type="button"
+            class="split-payment-toggle"
+            :aria-expanded="splitPaymentOptionsOpen"
+            @click="splitPaymentOptionsOpen = !splitPaymentOptionsOpen"
+          >
+            <span>{{ splitPaymentOptionsOpen ? 'Ocultar opciones' : 'Agregar otra forma de pago' }}</span>
+            <span aria-hidden="true">{{ splitPaymentOptionsOpen ? '−' : '＋' }}</span>
+          </button>
+          <div v-if="splitPaymentOptionsOpen || splitPayments.length" class="split-payment-content">
+            <p v-if="splitPayments.length === 0" class="split-payment-hint">El saldo pendiente se asignará automáticamente.</p>
+            <div class="split-payment-actions">
+              <button v-for="method in enabledPaymentMethodOptions" :key="method.code" type="button" class="split-add-button" @click="addSplitPayment(method.code)"><span aria-hidden="true">＋</span> {{ paymentLabel(method.code) }}</button>
+            </div>
+            <div v-if="splitPayments.length" class="split-payment-list">
+              <div v-for="(payment, index) in splitPayments" :key="index" class="split-payment-row">
+                <div class="split-payment-method">
+                  <span class="split-payment-symbol">{{ payment.method === 'Cash' ? '$' : payment.method === 'Card' ? '▰' : '•••' }}</span>
+                  <b>{{ paymentLabel(payment.method) }}</b>
+                </div>
+                <label class="split-payment-amount">
+                  <span>Monto</span>
+                  <span class="checkout-inline-input"><i>{{ payment.currency }}</i><input v-model.number="payment.amount" type="number" min="0.01" step="0.01" inputmode="decimal" :aria-label="`Monto en ${paymentLabel(payment.method)} (${payment.currency})`"></span>
+                  <BackOfficeSearchSelect :value="payment.currency" :aria-label="`Moneda de ${paymentLabel(payment.method)}`" @change="changeSplitPaymentCurrency(payment, ($event.target as HTMLSelectElement).value as CurrencyCode)">
+                    <option :value="systemCurrency">{{ systemCurrency }} · principal</option>
+                    <option :value="systemCurrency === 'MXN' ? 'USD' : 'MXN'" :disabled="checkoutConversionRate(systemCurrency === 'MXN' ? 'USD' : 'MXN') === null">{{ systemCurrency === 'MXN' ? 'USD' : 'MXN' }}</option>
+                  </BackOfficeSearchSelect>
+                  <small>Equivale a {{ money(convertCheckoutAmountToPrimary(payment.amount || 0, payment.currency) ?? 0) }}</small>
+                </label>
+                <label v-if="payment.method === 'Cash'" class="split-payment-amount">
+                  <span>Efectivo recibido</span>
+                  <span class="checkout-inline-input"><i>{{ payment.currency }}</i><input v-model.number="payment.cashReceived" type="number" min="0" step="0.01" inputmode="decimal" :aria-label="`Efectivo recibido en pago dividido (${payment.currency})`"></span>
+                </label>
+                <button type="button" class="split-payment-remove" :aria-label="`Quitar pago en ${paymentLabel(payment.method)}`" @click="removeSplitPayment(index)">×</button>
               </div>
-              <label class="split-payment-amount">
-                <span>Monto</span>
-                <span class="checkout-inline-input"><i>{{ payment.currency }}</i><input v-model.number="payment.amount" type="number" min="0.01" step="0.01" inputmode="decimal" :aria-label="`Monto en ${paymentLabel(payment.method)} (${payment.currency})`"></span>
-                <BackOfficeSearchSelect :value="payment.currency" :aria-label="`Moneda de ${paymentLabel(payment.method)}`" @change="changeSplitPaymentCurrency(payment, ($event.target as HTMLSelectElement).value as CurrencyCode)">
-                  <option :value="systemCurrency">{{ systemCurrency }} · principal</option>
-                  <option :value="systemCurrency === 'MXN' ? 'USD' : 'MXN'" :disabled="checkoutConversionRate(systemCurrency === 'MXN' ? 'USD' : 'MXN') === null">{{ systemCurrency === 'MXN' ? 'USD' : 'MXN' }}</option>
-                </BackOfficeSearchSelect>
-                <small>Equivale a {{ money(convertCheckoutAmountToPrimary(payment.amount || 0, payment.currency) ?? 0) }}</small>
-              </label>
-              <label v-if="payment.method === 'Cash'" class="split-payment-amount">
-                <span>Efectivo recibido</span>
-                <span class="checkout-inline-input"><i>{{ payment.currency }}</i><input v-model.number="payment.cashReceived" type="number" min="0" step="0.01" inputmode="decimal" :aria-label="`Efectivo recibido en pago dividido (${payment.currency})`"></span>
-              </label>
-              <button type="button" class="split-payment-remove" :aria-label="`Quitar pago en ${paymentLabel(payment.method)}`" @click="splitPayments.splice(index,1)">×</button>
             </div>
           </div>
         </section>
@@ -11359,6 +12867,16 @@ onBeforeUnmount(() => {
     <img v-if="!kitchenPrintMode && receiptSettingsState.showQr && receiptQrDataUrl" class="print-receipt-qr" :src="receiptQrDataUrl" :alt="`Código QR del recibo ${receiptToPrint.receiptNumber}`">
     <footer v-if="!kitchenPrintMode">{{ receiptSettingsState.footer || (receiptToPrint.offlinePending ? receiptLabel("offline") : receiptLabel("thanks")) }}</footer>
   </section>
+  <div v-if="saasFeatureNoticeOpen" class="saas-feature-notice-backdrop" @click.self="dismissSaasFeatureNotice">
+    <section class="saas-feature-notice" role="dialog" aria-modal="true" aria-labelledby="saas-feature-notice-title" aria-describedby="saas-feature-notice-message">
+      <button type="button" class="saas-feature-notice-close" aria-label="Cerrar aviso" @click="dismissSaasFeatureNotice">×</button>
+      <span class="saas-feature-notice-icon" aria-hidden="true">!</span>
+      <h2 id="saas-feature-notice-title">Función no incluida</h2>
+      <p id="saas-feature-notice-message">{{ saasFeatureNoticeMessage }}</p>
+      <button v-if="!saasPlanViewHidden" type="button" class="primary-button" @click="openSaasPlans">Ver planes y facturación</button>
+      <small>Este aviso se cerrará automáticamente en unos segundos.</small>
+    </section>
+  </div>
   <div class="toast" :class="{ show: toast }" role="status">{{ toast }}</div>
   <GlobalLoader :visible="globalLoading" label="Cargando tu espacio de trabajo…" />
 </template>

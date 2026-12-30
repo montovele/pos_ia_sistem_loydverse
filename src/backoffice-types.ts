@@ -455,6 +455,8 @@ export interface BackOfficeViewData {
   posSessionsActionLoading: boolean;
   posSessionsError: string;
   isAdmin: boolean;
+  demoProductsActionLoading: boolean;
+  demoProductsActionError: string;
   canManageEmployees: boolean;
   userPermissions: readonly string[];
   roleActionSettings: BackOfficeRoleActionSettings;
@@ -483,6 +485,7 @@ export interface BackOfficeViewData {
   recipeSaving: boolean;
   productionError: string;
   productionSaving: boolean;
+  canManageDemoProducts: boolean;
 }
 
 export interface BackOfficeViewProps extends BackOfficeViewData {
@@ -522,6 +525,7 @@ export interface BackOfficeViewEvents {
   configureLoyalty: [];
   viewCustomerLoyalty: [customerId: number];
   clearCustomerLoyalty: [];
+  clearDemoProducts: [];
   createStore: [];
   editStore: [store: BackOfficeViewData["stores"][number]];
   archiveStore: [store: BackOfficeViewData["stores"][number]];
