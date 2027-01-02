@@ -3,6 +3,7 @@ import type { Express, Request, Response } from "express";
 import type { DatabaseSync } from "node:sqlite";
 import { seedDemoCatalogForAccount } from "./demo-catalog";
 import { linkSaasAccountOwner } from "./saas-subscriptions";
+import { initializeEmailDeliveryLogSchema, recordEmailDeliveryLog } from "./email-delivery-logs";
 
 type RegistrationSessionUser = {
   id: number;
@@ -92,6 +93,7 @@ export function registerEmailAuthRoutes(app: Express, options: EmailAuthOptions)
     audit
   } = options;
 
+  initializeEmailDeliveryLogSchema(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS pending_saas_registrations (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,15 +154,23 @@ export function registerEmailAuthRoutes(app: Express, options: EmailAuthOptions)
       } else {
         await sendEmailVerificationCode(email, code);
       }
+      recordEmailDeliveryLog(db, { kind, outcome: "accepted", referenceId: id });
+      console.info("Email verification delivery accepted", { kind, recordId: id });
       return true;
     } catch (error) {
+      recordEmailDeliveryLog(db, { kind, outcome: "failed", referenceId: id, error });
       if (kind === "registration") {
         db.prepare("UPDATE pending_saas_registrations SET code_hash='',expires_at=?,requested_at=? WHERE id=? AND code_hash=?")
           .run(now.toISOString(), new Date(now.getTime() - resendDelayMs).toISOString(), id, codeHash);
       } else {
         db.prepare("DELETE FROM email_verification_codes WHERE user_id=? AND code_hash=?").run(id, codeHash);
       }
-      console.error("Email verification delivery failed", { kind, recordId: id, ...safeMailError(error) });
+      console.error("Email verification delivery failed", {
+        kind,
+        recordId: id,
+        stage: "send-code",
+        ...safeMailError(error)
+      });
       return false;
     }
   };
@@ -277,6 +287,7 @@ export function registerEmailAuthRoutes(app: Express, options: EmailAuthOptions)
     let userId: number;
     let storeId: number;
     let accountId: number;
+    let stage = "load-registration";
     try {
       const registration = db.prepare(`
         SELECT * FROM pending_saas_registrations
@@ -300,6 +311,7 @@ export function registerEmailAuthRoutes(app: Express, options: EmailAuthOptions)
         db.exec("COMMIT");
         return res.status(400).json({ error: invalidRegistrationCodeMessage });
       }
+      stage = "verify-code";
       if (!verifyPassword(code, registration.code_hash)) {
         const failedAttempts = registration.failed_attempts + 1;
         db.prepare("UPDATE pending_saas_registrations SET failed_attempts=?,code_hash=CASE WHEN ? >= ? THEN '' ELSE code_hash END WHERE id=?")
@@ -314,28 +326,42 @@ export function registerEmailAuthRoutes(app: Express, options: EmailAuthOptions)
       }
 
       const now = new Date().toISOString();
+      stage = "create-user";
       const userResult = db.prepare(`
         INSERT INTO users(name,username,email,email_verified_at,password_hash,role,active,created_at)
         VALUES(?,?,?,?,?,'admin',1,?)
       `).run(registration.name, registration.username, registration.email, now, registration.password_hash, now);
       userId = Number(userResult.lastInsertRowid);
+      stage = "create-account";
       const accountResult = db.prepare(`
         INSERT INTO saas_accounts(owner_user_id,name,status,created_at,updated_at)
         VALUES(?,?,'active',?,?)
       `).run(userId, registration.organization_name, now, now);
       accountId = Number(accountResult.lastInsertRowid);
+      stage = "create-store";
       const storeResult = db.prepare(`
         INSERT INTO stores(name,address,active,account_id)
         VALUES(?,'',1,?)
       `).run(registration.organization_name, accountId);
       storeId = Number(storeResult.lastInsertRowid);
+      stage = "link-account-owner";
       db.prepare("INSERT INTO user_stores(user_id,store_id) VALUES(?,?)").run(userId, storeId);
       linkSaasAccountOwner(db, accountId, userId, now);
+      stage = "seed-demo-catalog";
       seedDemoCatalogForAccount(db, accountId, storeId, now);
+      stage = "remove-pending-registration";
       db.prepare("DELETE FROM pending_saas_registrations WHERE id=?").run(registration.id);
+      stage = "audit-registration";
       audit?.(userId, "auth.registration.completed", "saas_account", String(accountId), { emailVerified: true });
       db.exec("COMMIT");
     } catch (error) {
+      const errorCode = error && typeof error === "object" && "code" in error &&
+        typeof error.code === "string" ? error.code : undefined;
+      console.error("SaaS registration verification failed", {
+        stage,
+        errorType: error instanceof Error ? error.name : typeof error,
+        errorCode
+      });
       try {
         db.exec("ROLLBACK");
       } catch (rollbackError) {

@@ -8,6 +8,8 @@ Los errores de ejecución de la aplicación (Vue/JavaScript, avisos de error nat
 
 Los errores HTTP y las excepciones de cualquier endpoint `/api/` se registran en **Superadministrador → Logs**. El registro guarda método, ruta sin parámetros de consulta, estado, duración, mensaje de error y, cuando existe, stack saneado; no guarda cuerpos de solicitudes/respuestas, cookies ni credenciales. Los eventos se eliminan después de 7 días y solo el superadministrador puede consultarlos.
 
+En **Superadministrador → Logs → Correo** se consultan los intentos de envío de códigos de alta, verificación de correo y recuperación de acceso, con resultado SMTP y códigos diagnósticos acotados. No se guardan destinatarios, códigos de verificación, mensajes ni contenido del correo; los eventos se conservan 30 días y solo el superadministrador puede consultarlos.
+
 ## Planes y facturación SaaS
 
 Cuando una función no está incluida en el plan, se muestra un aviso global con acceso a **Planes y facturación**; el aviso se cierra automáticamente. Los administradores de organización pueden abrir el Stripe Billing Portal desde esa vista. Configura Billing Portal en Stripe para permitir los cambios de suscripción que quieras ofrecer y define `STRIPE_SECRET_KEY` y `FRONTEND_URL` en el servidor. El portal requiere una suscripción vinculada a un cliente de Stripe; las pruebas locales sin cliente de Stripe no pueden abrirlo.

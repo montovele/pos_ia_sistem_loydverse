@@ -4,6 +4,7 @@ import BackOfficeView from "./components/BackOfficeView.vue";
 import BackOfficeSearchSelect from "./components/BackOfficeSearchSelect.vue";
 import GlobalLoader from "./components/GlobalLoader.vue";
 import SuperadminErrorLogPanel from "./components/SuperadminErrorLogPanel.vue";
+import SuperadminEmailLogPanel from "./components/SuperadminEmailLogPanel.vue";
 import coffeeProductArt from "./assets/product-defaults/coffee.svg";
 import drinkProductArt from "./assets/product-defaults/drinks.svg";
 import foodProductArt from "./assets/product-defaults/food.svg";
@@ -648,6 +649,7 @@ const superadminUsers = ref<SuperadminUser[]>([]);
 const superadminLoading = ref(false);
 const superadminError = ref("");
 const superadminTab = ref<"overview"|"accounts"|"plans"|"subscriptions"|"logs">("overview");
+const superadminLogsTab = ref<"api"|"email">("api");
 const superadminAccountForm = ref({ id: null as number|null, ownerUserId: null as number|null, name: "", status: "active" });
 const superadminPlanForm = ref({ code: "", name: "", description: "", amount: null as number|null, status: "active" });
 const superadminSubscriptionForm = ref({
@@ -11507,7 +11509,14 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <SuperadminErrorLogPanel v-if="superadminTab === 'logs'" />
+          <section v-if="superadminTab === 'logs'" class="superadmin-logs-section">
+            <nav class="superadmin-tabs" aria-label="Tipo de logs">
+              <button type="button" :class="{ active: superadminLogsTab === 'api' }" @click="superadminLogsTab = 'api'">Errores API</button>
+              <button type="button" :class="{ active: superadminLogsTab === 'email' }" @click="superadminLogsTab = 'email'">Correo</button>
+            </nav>
+            <SuperadminErrorLogPanel v-if="superadminLogsTab === 'api'" />
+            <SuperadminEmailLogPanel v-else />
+          </section>
 
           <section v-if="superadminTab === 'accounts'" class="superadmin-section">
             <div class="superadmin-section-grid">

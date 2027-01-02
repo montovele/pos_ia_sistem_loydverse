@@ -40,6 +40,7 @@ import {
   registerSuperadminHttpErrorLogRoute,
   setHttpErrorLogDetails
 } from "./http-error-logs";
+import { registerSuperadminEmailDeliveryLogRoute } from "./email-delivery-logs";
 import { registerMcpRoutes } from "./mcp-service";
 import { registerPasswordRecoveryRoutes } from "./password-recovery";
 import { registerEmailAuthRoutes } from "./email-auth";
@@ -1210,8 +1211,6 @@ const productVariantColumns = db.prepare("PRAGMA table_info(product_variants)").
 if (!productVariantColumns.some((column) => column.name === "variable_price")) {
   db.exec("ALTER TABLE product_variants ADD COLUMN variable_price INTEGER NOT NULL DEFAULT 0 CHECK(variable_price IN (0,1))");
 }
-db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_products_sku_unique ON products(LOWER(sku)) WHERE trim(sku)<>''");
-
 db.prepare(`
   INSERT OR IGNORE INTO backup_settings(id,enabled,scheduled_time,retention_days,last_scheduled_date,updated_at)
   VALUES(1,1,'23:00',90,NULL,?)
@@ -2228,6 +2227,7 @@ function requireSuperadmin(req: AuthRequest, res: Response, next: NextFunction) 
 }
 
 registerSuperadminHttpErrorLogRoute(app, db, requireUser, requireSuperadmin);
+registerSuperadminEmailDeliveryLogRoute(app, db, requireUser, requireSuperadmin);
 
 function isSaasBillingRoute(originalUrl: string) {
   const pathname = originalUrl.split("?", 1)[0].replace(/\/+$/, "") || "/";

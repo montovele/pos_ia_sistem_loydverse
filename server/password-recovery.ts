@@ -1,6 +1,7 @@
 import { randomInt } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import type { DatabaseSync } from "node:sqlite";
+import { initializeEmailDeliveryLogSchema, recordEmailDeliveryLog } from "./email-delivery-logs";
 
 type SessionRecord = { userId: number; storeId: number; expiresAt: number; posMode: boolean };
 type PasswordRecoveryOptions = {
@@ -41,6 +42,7 @@ function responseError(error: unknown) {
 
 export function registerPasswordRecoveryRoutes(app: Express, options: PasswordRecoveryOptions) {
   const { db, sessions, hashPassword, verifyPassword, sendVerificationCode, emailConfigured, audit } = options;
+  initializeEmailDeliveryLogSchema(db);
   const requestAttempts = new Map<string, { count: number; resetAt: number }>();
   let nextRateLimitCleanupAt = 0;
   const isRecoveryRequestRateLimited = (req: Request) => {
@@ -110,7 +112,9 @@ export function registerPasswordRecoveryRoutes(app: Express, options: PasswordRe
 
     try {
       await sendVerificationCode(email, code);
+      recordEmailDeliveryLog(db, { kind: "password-recovery", outcome: "accepted", referenceId: user.id });
     } catch (error) {
+      recordEmailDeliveryLog(db, { kind: "password-recovery", outcome: "failed", referenceId: user.id, error });
       db.prepare(`
         UPDATE password_recovery_codes SET code_hash='',expires_at=?
         WHERE user_id=? AND code_hash=?

@@ -10,6 +10,7 @@ import {
   activateSaasSubscriptionFromStripe,
   getOrCreateStripePlanPrice,
   registerSaasSubscriptionRoutes,
+  migrateTenantScopedIdentifierConstraints,
   initializeSaasTenantSchema,
   initializeSaasSubscriptionSchema,
   initializeTenantDataSchema,
@@ -79,6 +80,28 @@ function createDatabase() {
   initializeSaasTenantSchema(db);
   return db;
 }
+
+test("startup removes the stale global product SKU index after tenant scoping was already migrated", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE products(id INTEGER PRIMARY KEY,sku TEXT NOT NULL,account_id INTEGER);
+      CREATE UNIQUE INDEX idx_products_sku_unique ON products(LOWER(sku)) WHERE trim(sku)<>'';
+      CREATE UNIQUE INDEX idx_products_account_sku_unique
+        ON products(account_id,LOWER(sku)) WHERE trim(sku)<>'' AND account_id IS NOT NULL;
+      CREATE TABLE saas_schema_migrations(name TEXT PRIMARY KEY,applied_at TEXT NOT NULL);
+      INSERT INTO saas_schema_migrations(name,applied_at)
+      VALUES('tenant_scoped_identifier_uniqueness_v1','2026-12-25T21:35:58.886Z');
+    `);
+    migrateTenantScopedIdentifierConstraints(db);
+
+    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_products_sku_unique'").get(), undefined);
+    db.prepare("INSERT INTO products(sku,account_id) VALUES(?,?)").run("DEMO-ESPRESSO", 1);
+    db.prepare("INSERT INTO products(sku,account_id) VALUES(?,?)").run("DEMO-ESPRESSO", 2);
+  } finally {
+    db.close();
+  }
+});
 
 test("seeds commercial plans and starts a 14-day trial with entitlements", () => {
   const db = createDatabase();

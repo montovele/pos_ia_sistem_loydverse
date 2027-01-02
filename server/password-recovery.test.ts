@@ -77,6 +77,10 @@ test("recovery request is generic and a valid code resets the password and revok
     assert.equal(request.status, 202);
     assert.match((await request.json()).message, /Si los datos coinciden/);
     assert.equal(sentCodes.length, 1);
+    assert.deepEqual(
+      { ...(context.db.prepare("SELECT kind,outcome,stage FROM email_delivery_logs").get() as Record<string, unknown>) },
+      { kind: "password-recovery", outcome: "accepted", stage: "smtp-send" }
+    );
     assert.equal(sentCodes[0].email, "sam@example.com");
     assert.match(sentCodes[0].code, /^\d{6}$/);
 
@@ -116,6 +120,32 @@ test("recovery request is generic and a valid code resets the password and revok
       })
     });
     assert.equal(reusedCode.status, 400);
+  } finally {
+    await context.close();
+  }
+});
+
+test("records failed recovery email delivery without exposing the recipient or code", async () => {
+  const context = await createRecoveryTestServer(async () => {
+    throw Object.assign(new Error("Mailbox rejected"), { code: "EENVELOPE", responseCode: 550 });
+  });
+  try {
+    const response = await fetch(`${context.url}/api/auth/recovery/request`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "sam.lee", email: "sam@example.com" })
+    });
+    assert.equal(response.status, 202);
+    const log = { ...(context.db.prepare(`
+      SELECT kind,outcome,error_code,response_code FROM email_delivery_logs
+    `).get() as Record<string, unknown>) };
+    assert.deepEqual(log, {
+      kind: "password-recovery",
+      outcome: "failed",
+      error_code: "EENVELOPE",
+      response_code: 550
+    });
+    assert.doesNotMatch(JSON.stringify(log), /sam@example\.com|Mailbox rejected/);
   } finally {
     await context.close();
   }

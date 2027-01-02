@@ -120,6 +120,9 @@ async function createEmailAuthTestServer(
 
 test("registration verifies email before provisioning an isolated account and signing in", async () => {
   const sentCodes: Array<{ email: string; code: string }> = [];
+  const loggedDeliveries: unknown[][] = [];
+  const originalConsoleInfo = console.info;
+  console.info = (...args: unknown[]) => loggedDeliveries.push(args);
   const context = await createEmailAuthTestServer(async (email, code) => {
     sentCodes.push({ email, code });
   });
@@ -137,6 +140,14 @@ test("registration verifies email before provisioning an isolated account and si
     });
     assert.equal(registration.status, 202);
     assert.equal(sentCodes.length, 1);
+    assert.deepEqual(
+      { ...(context.db.prepare("SELECT kind,outcome,stage FROM email_delivery_logs").get() as Record<string, unknown>) },
+      { kind: "registration", outcome: "accepted", stage: "smtp-send" }
+    );
+    assert.equal(loggedDeliveries.length, 1);
+    assert.equal(loggedDeliveries[0][0], "Email verification delivery accepted");
+    assert.deepEqual(loggedDeliveries[0][1], { kind: "registration", recordId: 1 });
+    assert.doesNotMatch(JSON.stringify(loggedDeliveries), new RegExp(`sam@example\\.com|${sentCodes[0].code}`));
     assert.equal(sentCodes[0].email, "sam@example.com");
     assert.match(sentCodes[0].code, /^\d{6}$/);
     assert.equal((context.db.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number }).count, 0);
@@ -165,6 +176,50 @@ test("registration verifies email before provisioning an isolated account and si
     assert.equal((context.db.prepare("SELECT role FROM saas_account_users WHERE user_id=?").get(session.id) as { role: string }).role, "admin");
     assert.equal((context.db.prepare("SELECT COUNT(*) AS count FROM pending_saas_registrations").get() as { count: number }).count, 0);
   } finally {
+    console.info = originalConsoleInfo;
+    await context.close();
+  }
+});
+
+test("registration verification logs the failing provisioning stage without logging the code and allows retry", async () => {
+  const sentCodes: string[] = [];
+  const context = await createEmailAuthTestServer(async (_email, code) => {
+    sentCodes.push(code);
+  });
+  const loggedErrors: unknown[][] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => loggedErrors.push(args);
+  try {
+    await fetch(`${context.url}/api/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Sam Lee",
+        organizationName: "Tienda Sam",
+        username: "sam.lee",
+        email: "sam@example.com",
+        password: "a-very-long-password"
+      })
+    });
+    context.db.exec(`
+      CREATE TRIGGER reject_demo_seed BEFORE INSERT ON products
+      BEGIN SELECT RAISE(ABORT,'simulated catalog failure'); END;
+    `);
+
+    const verify = () => fetch(`${context.url}/api/auth/register/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "sam.lee", email: "sam@example.com", code: sentCodes[0] })
+    });
+    assert.equal((await verify()).status, 500);
+    assert.match(JSON.stringify(loggedErrors), /seed-demo-catalog/);
+    assert.doesNotMatch(JSON.stringify(loggedErrors), new RegExp(sentCodes[0]));
+    assert.equal((context.db.prepare("SELECT COUNT(*) AS count FROM pending_saas_registrations").get() as { count: number }).count, 1);
+
+    context.db.exec("DROP TRIGGER reject_demo_seed");
+    assert.equal((await verify()).status, 200);
+  } finally {
+    console.error = originalConsoleError;
     await context.close();
   }
 });
@@ -189,6 +244,10 @@ test("existing users can verify an unverified email and codes are single use", a
     });
     assert.equal(request.status, 202);
     assert.equal(sentCodes.length, 1);
+    assert.deepEqual(
+      { ...(context.db.prepare("SELECT kind,outcome FROM email_delivery_logs").get() as Record<string, unknown>) },
+      { kind: "email-verification", outcome: "accepted" }
+    );
 
     const confirm = () => fetch(`${context.url}/api/auth/email-verification/confirm`, {
       method: "POST",
@@ -320,6 +379,11 @@ test("failed email delivery is reported and the registration can be retried", as
     });
     assert.equal((await request()).status, 503);
     assert.equal((context.db.prepare("SELECT code_hash FROM pending_saas_registrations").get() as { code_hash: string }).code_hash, "");
+    assert.deepEqual(
+      { ...(context.db.prepare("SELECT kind,outcome,error_code,cause_code FROM email_delivery_logs").get() as Record<string, unknown>) },
+      { kind: "registration", outcome: "failed", error_code: "ESOCKET", cause_code: "ECONNREFUSED" }
+    );
+    assert.match(JSON.stringify(loggedErrors), /send-code/);
     assert.match(JSON.stringify(loggedErrors), /ECONNREFUSED/);
     assert.match(JSON.stringify(loggedErrors), /self-signed certificate in certificate chain/);
     shouldFail = false;

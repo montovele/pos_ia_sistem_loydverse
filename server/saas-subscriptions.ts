@@ -571,6 +571,7 @@ export function migrateTenantScopedIdentifierConstraints(db: Database) {
       applied_at TEXT NOT NULL
     )
   `);
+  db.exec("DROP INDEX IF EXISTS idx_products_sku_unique");
   if (db.prepare("SELECT name FROM saas_schema_migrations WHERE name=?").get(migrationName)) return;
 
   db.exec("BEGIN IMMEDIATE");
