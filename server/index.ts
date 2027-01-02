@@ -44,6 +44,7 @@ import { registerMcpRoutes } from "./mcp-service";
 import { registerPasswordRecoveryRoutes } from "./password-recovery";
 import { registerEmailAuthRoutes } from "./email-auth";
 import { registerPinLoginRoute } from "./pin-auth";
+import { shouldRequireLoginStoreSelection } from "./login-store-selection";
 import { archiveDemoProducts, demoCatalogItems, ensureDemoCatalogForAccount } from "./demo-catalog";
 import { issueTerminalRevocationChallenge, revokeTenantTerminalSession } from "./terminal-session-utils";
 import SupportEmailService, { hasSmtpConfiguration } from "../MailEngine/services/SupportEmailService.js";
@@ -2859,7 +2860,7 @@ app.post("/api/auth/login", (req, res) => {
     if (accessibleStores.length === 0) {
       return res.status(403).json({ error: "No tienes sucursales activas asignadas." });
     }
-    if (accessibleStores.length > 1) {
+    if (shouldRequireLoginStoreSelection(row.isSuperadmin === 1, requestedStoreId, accessibleStores.length)) {
       return res.json({
         requiresStoreSelection: true,
         stores: accessibleStores.map(({ id, name }) => ({ id, name }))
