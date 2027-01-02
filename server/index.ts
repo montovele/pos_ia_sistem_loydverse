@@ -34,6 +34,12 @@ import {
 import { isDailyBackupDue, isSnapshotExpired, localDateBounds, localDateKey } from "./backup-utils";
 import { listAvailablePrintClientReleases } from "./print-client-releases";
 import { parseApplicationErrorPayload } from "./app-error-logs";
+import {
+  createHttpErrorLoggingMiddleware,
+  initializeHttpErrorLogSchema,
+  registerSuperadminHttpErrorLogRoute,
+  setHttpErrorLogDetails
+} from "./http-error-logs";
 import { registerMcpRoutes } from "./mcp-service";
 import { registerPasswordRecoveryRoutes } from "./password-recovery";
 import { registerEmailAuthRoutes } from "./email-auth";
@@ -170,6 +176,7 @@ const allowedCorsOrigins = new Set([
   ...(process.env.POS_CORS_ORIGINS || "").split(",").map((origin) => origin.trim()).filter(Boolean)
 ]);
 const db = new DatabaseSync(resolve(process.cwd(), "server", "pos.sqlite"));
+initializeHttpErrorLogSchema(db);
 type PendingCurrencyQuote = {
   userId: number;
   accountId?: number;
@@ -216,6 +223,7 @@ function requireTenantAdmin(req: AuthRequest, res: Response, next: NextFunction)
 }
 
 app.disable("x-powered-by");
+app.use(createHttpErrorLoggingMiddleware(db));
 app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
@@ -2217,6 +2225,8 @@ function requireSuperadmin(req: AuthRequest, res: Response, next: NextFunction) 
   }
   next();
 }
+
+registerSuperadminHttpErrorLogRoute(app, db, requireUser, requireSuperadmin);
 
 function isSaasBillingRoute(originalUrl: string) {
   const pathname = originalUrl.split("?", 1)[0].replace(/\/+$/, "") || "/";
@@ -11909,7 +11919,9 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use((error: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+app.use((error: Error & { status?: number }, req: Request, res: Response, _next: NextFunction) => {
+  setHttpErrorLogDetails(req, error);
+  console.error(`[http] ${req.method} ${req.path} failed:`, error);
   res.status(error.status || 500).json({ error: "No se pudo completar la solicitud." });
 });
 

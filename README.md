@@ -6,6 +6,8 @@ En **Back Office → Configuración → Funciones** se resumen las capacidades l
 
 Los errores de ejecución de la aplicación (Vue/JavaScript, avisos de error nativos y fallos de carga o impresión en Android) se envían al servidor cuando existe una sesión autenticada. Los reportes pendientes se conservan localmente y se reintentan al recuperar la conexión o la sesión. Los administradores pueden revisarlos en **Back Office → Logs → Errores de la app**. Se sanean credenciales, no se adjuntan recibos ni payloads de ventas y los logs se conservan hasta 90 días.
 
+Los errores HTTP y las excepciones de cualquier endpoint `/api/` se registran en **Superadministrador → Logs**. El registro guarda método, ruta sin parámetros de consulta, estado, duración, mensaje de error y, cuando existe, stack saneado; no guarda cuerpos de solicitudes/respuestas, cookies ni credenciales. Los eventos se eliminan después de 7 días y solo el superadministrador puede consultarlos.
+
 ## Planes y facturación SaaS
 
 Cuando una función no está incluida en el plan, se muestra un aviso global con acceso a **Planes y facturación**; el aviso se cierra automáticamente. Los administradores de organización pueden abrir el Stripe Billing Portal desde esa vista. Configura Billing Portal en Stripe para permitir los cambios de suscripción que quieras ofrecer y define `STRIPE_SECRET_KEY` y `FRONTEND_URL` en el servidor. El portal requiere una suscripción vinculada a un cliente de Stripe; las pruebas locales sin cliente de Stripe no pueden abrirlo.

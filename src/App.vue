@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import BackOfficeView from "./components/BackOfficeView.vue";
 import BackOfficeSearchSelect from "./components/BackOfficeSearchSelect.vue";
 import GlobalLoader from "./components/GlobalLoader.vue";
+import SuperadminErrorLogPanel from "./components/SuperadminErrorLogPanel.vue";
 import coffeeProductArt from "./assets/product-defaults/coffee.svg";
 import drinkProductArt from "./assets/product-defaults/drinks.svg";
 import foodProductArt from "./assets/product-defaults/food.svg";
@@ -646,7 +647,7 @@ const superadminPlans = ref<SuperadminPlan[]>([]);
 const superadminUsers = ref<SuperadminUser[]>([]);
 const superadminLoading = ref(false);
 const superadminError = ref("");
-const superadminTab = ref<"overview"|"accounts"|"plans"|"subscriptions">("overview");
+const superadminTab = ref<"overview"|"accounts"|"plans"|"subscriptions"|"logs">("overview");
 const superadminAccountForm = ref({ id: null as number|null, ownerUserId: null as number|null, name: "", status: "active" });
 const superadminPlanForm = ref({ code: "", name: "", description: "", amount: null as number|null, status: "active" });
 const superadminSubscriptionForm = ref({
@@ -9833,21 +9834,35 @@ function handlePublicViewHashChange() {
 
 function applySeoMetadata() {
   if (typeof document === "undefined") return;
+  let robots = "index, follow, max-image-preview:large";
 
   if (authUser.value) {
     document.title = "dinamicStation | Área de trabajo";
-    setMetaTag("name", "robots", "noindex, nofollow");
-    return;
-  }
-
-  if (isLoginView.value) {
+    setMetaTag("name", "description", "Área de trabajo privada de dinamicStation.");
+    robots = "noindex, nofollow";
+    setMetaTag("property", "og:title", document.title);
+    setMetaTag("property", "og:description", "Área de trabajo privada de dinamicStation.");
+    setMetaTag("name", "twitter:title", document.title);
+    setMetaTag("name", "twitter:description", "Área de trabajo privada de dinamicStation.");
+  } else if (isLoginView.value) {
     document.title = "Iniciar sesión | dinamicStation";
     setMetaTag("name", "description", "Accede a tu cuenta de dinamicStation para gestionar ventas, inventario y sucursales.");
+    robots = "noindex, follow";
+    setMetaTag("property", "og:title", document.title);
+    setMetaTag("property", "og:description", "Accede a tu cuenta de dinamicStation para gestionar ventas, inventario y sucursales.");
+    setMetaTag("name", "twitter:title", document.title);
+    setMetaTag("name", "twitter:description", "Accede a tu cuenta de dinamicStation para gestionar ventas, inventario y sucursales.");
   } else {
-    document.title = "dinamicStation | Sistema de punto de venta e inventario";
-    setMetaTag("name", "description", "dinamicStation es un punto de venta para administrar ventas, inventario, clientes, empleados y sucursales desde una sola plataforma.");
+    document.title = "Punto de venta e inventario para negocios | dinamicStation";
+    setMetaTag("name", "description", "Controla ventas, inventario, clientes, empleados y sucursales con dinamicStation, un sistema de punto de venta en línea para administrar tu negocio.");
+    setMetaTag("property", "og:title", document.title);
+    setMetaTag("property", "og:description", "Controla ventas, inventario, clientes, empleados y sucursales con dinamicStation, un sistema de punto de venta en línea para administrar tu negocio.");
+    setMetaTag("name", "twitter:title", document.title);
+    setMetaTag("name", "twitter:description", "Controla ventas, inventario, clientes, empleados y sucursales con dinamicStation, un sistema de punto de venta en línea para administrar tu negocio.");
   }
-  setMetaTag("name", "robots", "index, follow, max-image-preview:large");
+  setMetaTag("name", "robots", robots);
+  setMetaTag("name", "googlebot", robots);
+  setMetaTag("property", "og:url", "https://posdinamic.ssaxxon.com/");
 }
 
 function setMetaTag(attribute: "name" | "property", key: string, content: string) {
@@ -9940,7 +9955,7 @@ onBeforeUnmount(() => {
     <div v-if="!isLoginView" class="landing-main">
       <section class="landing-intro">
         <p class="landing-eyebrow"><span class="landing-status-dot" :class="{ offline: !serviceOnline }"></span>{{ serviceOnline ? 'PLATAFORMA EN LÍNEA' : 'SISTEMA DE PUNTO DE VENTA' }}</p>
-        <h1>Tu negocio,<br><em>en cada detalle.</em></h1>
+        <h1>Punto de venta e inventario<br><em>para tu negocio.</em></h1>
         <p class="landing-lead">Vende, administra tu inventario y conoce el movimiento de tus sucursales desde una sola plataforma. Menos tareas dispersas, más claridad para operar.</p>
         <div class="landing-feature-list">
           <article>
@@ -11465,6 +11480,7 @@ onBeforeUnmount(() => {
             <button type="button" :class="{ active: superadminTab === 'accounts' }" @click="superadminTab = 'accounts'">Cuentas <b>{{ superadminStatus?.accounts ?? 0 }}</b></button>
             <button type="button" :class="{ active: superadminTab === 'plans' }" @click="superadminTab = 'plans'">Planes <b>{{ superadminPlans.length }}</b></button>
             <button type="button" :class="{ active: superadminTab === 'subscriptions' }" @click="superadminTab = 'subscriptions'">Suscripciones <b>{{ superadminStatus?.subscriptions ?? 0 }}</b></button>
+            <button type="button" :class="{ active: superadminTab === 'logs' }" @click="superadminTab = 'logs'">Logs</button>
           </nav>
 
           <section v-if="superadminTab === 'overview'" class="superadmin-overview">
@@ -11490,6 +11506,8 @@ onBeforeUnmount(() => {
               </article>
             </div>
           </section>
+
+          <SuperadminErrorLogPanel v-if="superadminTab === 'logs'" />
 
           <section v-if="superadminTab === 'accounts'" class="superadmin-section">
             <div class="superadmin-section-grid">
